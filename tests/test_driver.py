@@ -4,6 +4,39 @@ values). The driver module imports cleanly off Windows: Win32 calls
 live inside functions."""
 import importlib.util, os, sys, tempfile
 
+
+def _use_windows_fixture_owner():
+    """Make this test process create fixtures owned by its user SID.
+
+    An elevated runner can default to the Administrators group as
+    object owner. The production guard intentionally rejects that
+    owner. Change only this test process's default for new files;
+    keep the real DACL path and its independent owner check intact.
+    """
+    import win32api
+    import win32security
+
+    token = win32security.OpenProcessToken(
+        win32api.GetCurrentProcess(),
+        win32security.TOKEN_QUERY | win32security.TOKEN_ADJUST_DEFAULT,
+    )
+    try:
+        user_sid = win32security.GetTokenInformation(
+            token, win32security.TokenUser)[0]
+        win32security.SetTokenInformation(
+            token, win32security.TokenOwner, user_sid)
+        owner_sid = win32security.GetTokenInformation(
+            token, win32security.TokenOwner)
+        if (win32security.ConvertSidToStringSid(owner_sid) !=
+                win32security.ConvertSidToStringSid(user_sid)):
+            raise RuntimeError("Windows test fixture owner did not become the test user")
+    finally:
+        token.Close()
+
+
+if os.name == "nt":
+    _use_windows_fixture_owner()
+
 tmp = tempfile.mkdtemp()
 os.environ["WINPILOT_HOME"] = tmp
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -525,6 +558,8 @@ try:
     d._capture_image = _fake_capture
     _r = d.shot({"scope": "screen"})
     check("shot success private storage", _r["ok"] is True, str(_r))
+    if not _r["ok"]:
+        raise AssertionError("Screenshot fixture failed: %s" % _r.get("error", _r))
     check("shot previous capture deleted",
           not os.path.exists(os.path.join(d.SHOT_DIR, "shot-old.png")))
     if os.name != "nt":
