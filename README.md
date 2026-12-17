@@ -8,7 +8,7 @@ Winpilot (`drqebas-crypto/winpilot`) is a source-only, MIT-licensed Windows UI A
 
 **What it isn't:** An AI model, agent planner, shell, or security sandbox. The bridge uses a custom JSON-lines protocol over a Unix socket, not MCP. There are no prebuilt installers or PyPI packages.
 
-> **Early preview:** The [first public CI run](https://github.com/drqebas-crypto/winpilot/actions/runs/49962841081) passed both Linux jobs (Python 3.11 and 3.12). Windows smoke failed in the screenshot test: the bare runner lacked a Windows dependency (`pywin32`), and the test asserted POSIX file permissions. This is a test setup gap; the Windows CI result is still red for that snapshot.
+> **Early preview:** The [first public CI run](https://github.com/drqebas-crypto/winpilot/actions/runs/49962841081) passed both Linux jobs (Python 3.11 and 3.12). Windows smoke failed in the screenshot test: the bare runner lacked a Windows dependency (`pywin32`), and the test asserted POSIX file permissions. The test setup has since been fixed. The [follow-up CI run](https://github.com/drqebas-crypto/winpilot/actions/runs/49982503874) passed Windows smoke and both Linux jobs (Python 3.11 and 3.12).
 
 **Start here:** [Quickstart](#quickstart) covers the Windows driver, the forwarding-only SSH setup, and the Linux bridge. Try it on a test desktop and start in read-only mode. See the [threat model](#threat-model) before enabling control.
 
