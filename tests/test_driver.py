@@ -969,10 +969,29 @@ try:
     check("D14 launch rate cap", d.launch({"app":"notepad"})["ok"] is False)
 finally:
     d.subprocess.Popen=_orig_popen; d.time.sleep=_orig_sleep3; d._LAUNCH_MONO.clear()
-# D16 dpi failure not cached
-d._SCALE=None
-check("D16 dpi no grab failure uncached", d.dpi_scale()==1.0 and d._SCALE is None)
-check("D16 pywinauto absent degraded flag", d._PYWINAUTO_OK is False)
+# D16: inject the failure modes explicitly. On a Windows runner the
+# native DPI call succeeds and pywinauto is installed for the ACL suite.
+import ctypes as _ctypes
+from types import SimpleNamespace as _SimpleNamespace
+from unittest.mock import patch as _patch
+
+_saved_scale, _saved_scale_mono = d._SCALE, d._SCALE_MONO[:]
+try:
+    d._SCALE = None
+    _bad_user32 = _SimpleNamespace(GetDpiForSystem=lambda: 0)
+    with _patch.object(_ctypes, "windll", _SimpleNamespace(user32=_bad_user32),
+                       create=True):
+        check("D16 dpi no grab failure uncached",
+              d.dpi_scale() == 1.0 and d._SCALE is None)
+finally:
+    d._SCALE, d._SCALE_MONO[:] = _saved_scale, _saved_scale_mono
+
+_no_pywinauto_spec = importlib.util.spec_from_file_location(
+    "winpilot_driver_missing_pywinauto", d.__file__)
+_no_pywinauto = importlib.util.module_from_spec(_no_pywinauto_spec)
+with _patch.dict(sys.modules, {"pywinauto": None}):
+    _no_pywinauto_spec.loader.exec_module(_no_pywinauto)
+check("D16 pywinauto absent degraded flag", _no_pywinauto._PYWINAUTO_OK is False)
 # D17/D21 strict coords/scroll/double
 _orig_vd7=d.virtual_desktop; d.virtual_desktop=lambda: {"x":0,"y":0,"w":1920,"h":1080}
 try:
