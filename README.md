@@ -1,27 +1,18 @@
 # Winpilot
 
-Auditable, zero-telemetry Python UI Automation driver and
-SSH-bridged agent bridge for Windows. Source-only (no unsigned
-binaries), no public tunnels, no raw shell tool, local read-only
-veto, and automatic yield when a human touches the mouse or
-keyboard.
+**Give an agent you already run Windows UI controls, without giving it a shell.**
 
-The bridge protocol is a **custom JSON-lines protocol** (one JSON
-request object per line over a Unix socket, one envelope object
-back). It is **not MCP**: there is no MCP handshake, `tools/list`,
-or MCP transport. If you want MCP, write an adapter in front of
-the socket; do not describe this bridge as an MCP server.
+Winpilot (`drqebas-crypto/winpilot`) is a source-only, MIT-licensed Windows UI Automation driver with a Linux bridge. Control runs through a private SSH forward, with per-caller permissions, a local read-only switch, and audit receipts that distinguish actions sent, not sent, or uncertain. Typing sends Unicode without replacing the clipboard. The driver and bridge contain no built-in telemetry.
 
-> **Status:** `v0.1.0` pre-release, source-only. No prebuilt `.exe`
-> installers or PyPI packages. Read the code before running it.
+<p dir="rtl" lang="ar"><strong>بالعربية:</strong> يتيح Winpilot لوكيلك التحكم في واجهة ويندوز، من دون وصول إلى سطر الأوامر.<br>يعمل عبر نفق SSH خاص، مع صلاحيات لكل وكيل ووضع قراءة فقط يمكن تفعيله محليًا.</p>
 
-Winpilot is the deterministic, auditable alternative to
-vision-only screenshot-loop agents and unsigned shell-enabled
-desktop agents: UIA tree instead of pixel guessing, per-caller
-policy and hashed audit instead of anonymous control, source-only
-instead of unsigned binaries. A local confirm-state gate for
-destructive actions is deferred to v0.2 (the read-only veto is
-the v0.1 boundary); no HUD overlay by design.
+**What it isn't:** An AI model, agent planner, shell, or security sandbox. The bridge uses a custom JSON-lines protocol over a Unix socket, not MCP. There are no prebuilt installers or PyPI packages.
+
+> **Early preview:** The [first public CI run](https://github.com/drqebas-crypto/winpilot/actions/runs/49962841081) passed both Linux jobs (Python 3.11 and 3.12). Windows smoke failed in the screenshot test: the bare runner lacked a Windows dependency (`pywin32`), and the test asserted POSIX file permissions. This is a test setup gap; the Windows CI result is still red for that snapshot.
+
+**Start here:** [Quickstart](#quickstart) covers the Windows driver, the forwarding-only SSH setup, and the Linux bridge. Try it on a test desktop and start in read-only mode. See the [threat model](#threat-model) before enabling control.
+
+A local confirmation step for destructive actions is deferred to v0.2; the local read-only switch is the v0.1 boundary. No on-screen overlay is provided.
 
 ## Why this exists
 
