@@ -1,0 +1,16 @@
+{
+  "callers": {
+    "agent": {
+      "windows-desktop": {
+        "tools": [
+          "win_status",
+          "win_tree",
+          "win_screenshot",
+          "win_tabtext"
+        ],
+        "scope_ceiling": "win:read",
+        "rate_per_min": 60
+      }
+    }
+  }
+}

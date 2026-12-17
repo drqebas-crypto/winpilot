@@ -1,0 +1,12 @@
+{
+  "socket_path": "/run/winpilot/bridge.sock",
+  "audit_path": "/var/log/winpilot/audit.jsonl",
+  "policy_path": "/etc/winpilot/policy.json",
+  "token_file": "/etc/winpilot/driver-token",
+  "upstream_host": "127.0.0.1",
+  "upstream_port": 18778,
+  "uid_callers": {
+    "1000": "agent"
+  },
+  "device": "windows-desktop"
+}

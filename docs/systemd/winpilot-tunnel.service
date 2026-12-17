@@ -1,0 +1,38 @@
+# Winpilot SSH tunnel template. Install as
+# /etc/systemd/system/winpilot-tunnel.service, adjust paths/user,
+# create /etc/winpilot/tunnel.env from tunnel.env.example (0600),
+# then: systemctl daemon-reload && systemctl enable --now winpilot-tunnel
+# The forwarding account name in tunnel.env must be the same
+# dedicated account named in the Windows sshd_config Match block
+# and authorized_keys line (docs/ssh-forward.md).
+[Unit]
+Description=Winpilot forwarding-only SSH tunnel to Windows driver
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=winpilot
+Group=winpilot
+EnvironmentFile=/etc/winpilot/tunnel.env
+# Explicit flags, no ssh config aliases. Forwards loopback
+# 127.0.0.1:18778 to the Windows driver 127.0.0.1:18777 only.
+# A SOCKS5 proxy in front of SSH (userspace private-network
+# hosts) is an ssh-layer option only: add
+#   -o ProxyCommand="nc -X 5 -x 127.0.0.1:1055 %h %p"
+# There is no bridge-config proxy setting.
+ExecStart=/usr/bin/ssh -F /dev/null -i /etc/winpilot/win_forward_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/winpilot/known_hosts -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ForwardAgent=no -o ForwardX11=no -o RequestTTY=no -o PermitLocalCommand=no -N -L 127.0.0.1:18778:127.0.0.1:18777 ${WINPILOT_WIN_USER}@${WINPILOT_WIN_HOST}
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/winpilot
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

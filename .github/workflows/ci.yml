@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Unit tests (Linux, Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Compile check
+        run: python -m py_compile bridge/winpilot_bridge.py driver/driver.py tests/test_bridge.py tests/test_driver.py scripts/validate_examples.py
+      - name: Validate JSON examples
+        run: |
+          python -m json.tool policy.example.json > /dev/null
+          python -m json.tool bridge/bridge-config.example.json > /dev/null
+      - name: Validate examples, systemd templates and doc consistency
+        run: python3 scripts/validate_examples.py
+      - name: Verify systemd unit templates
+        run: |
+          # Templates reference the production user/paths; verify
+          # syntax on copies adjusted to the runner so a missing
+          # winpilot user or /opt/winpilot tree is not a failure.
+          mkdir -p /tmp/winpilot-units
+          for unit in docs/systemd/winpilot-bridge.service docs/systemd/winpilot-tunnel.service; do
+            sed -e "s|^User=winpilot|User=$(id -un)|" \
+                -e "s|^Group=winpilot|Group=$(id -gn)|" \
+                -e "s|/opt/winpilot|$GITHUB_WORKSPACE|g" \
+                -e "s|EnvironmentFile=/etc/winpilot/tunnel.env|EnvironmentFile=$GITHUB_WORKSPACE/docs/systemd/tunnel.env.example|" \
+                "$unit" > "/tmp/winpilot-units/$(basename "$unit")"
+          done
+          systemd-analyze verify /tmp/winpilot-units/winpilot-bridge.service /tmp/winpilot-units/winpilot-tunnel.service
+      - name: Run mocked safety tests
+        run: |
+          python3 tests/test_driver.py
+          python3 tests/test_bridge.py
+
+  windows-smoke:
+    # Driver imports cleanly without pywinauto installed (Win32 calls
+    # live inside functions), so guard tests run on a bare runner.
+    # The bridge is Linux-only (AF_UNIX + SO_PEERCRED): it is
+    # compile-checked here and its test file must print its
+    # explicit SKIP line rather than silently passing.
+    name: Windows smoke (compile + driver guard tests, bridge skip)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+      - name: Compile check
+        run: python -m py_compile bridge/winpilot_bridge.py driver/driver.py tests/test_bridge.py tests/test_driver.py scripts/validate_examples.py
+      - name: Bridge tests explicitly skip on Windows
+        shell: pwsh
+        run: |
+          $out = python tests/test_bridge.py
+          Write-Host $out
+          if ($out -notmatch "SKIP test_bridge") { throw "bridge tests did not explicitly skip on Windows" }
+      - name: Run driver guard tests
+        run: python tests/test_driver.py

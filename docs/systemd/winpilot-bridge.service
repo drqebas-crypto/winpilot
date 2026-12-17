@@ -1,0 +1,50 @@
+# Winpilot bridge template. Install as
+# /etc/systemd/system/winpilot-bridge.service.
+#
+# Paths match bridge/bridge-config.example.json exactly:
+#   config  /etc/winpilot/bridge-config.json
+#   policy  /etc/winpilot/policy.json
+#   token   /etc/winpilot/driver-token   (0600, owner winpilot)
+#   socket  /run/winpilot/bridge.sock    (0660, group winpilot)
+#   audit   /var/log/winpilot/audit.jsonl (0600)
+# Create the group and user first, and add every agent uid that
+# may call the bridge to the winpilot group (socket access), e.g.
+#   sudo groupadd --system winpilot
+#   sudo useradd --system --gid winpilot --no-create-home winpilot
+#   sudo usermod -aG winpilot <agent-user>
+# Caller identity is the peer uid mapped in uid_callers; group
+# membership only controls who can open the socket.
+[Unit]
+Description=Winpilot bridge (custom JSON-lines protocol, policy + audit)
+Wants=winpilot-tunnel.service
+After=network-online.target winpilot-tunnel.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=winpilot
+Group=winpilot
+WorkingDirectory=/opt/winpilot
+Environment=WINPILOT_BRIDGE_CONFIG=/etc/winpilot/bridge-config.json
+ExecStart=/usr/bin/python3 /opt/winpilot/bridge/winpilot_bridge.py
+Restart=on-failure
+RestartSec=5
+UMask=0117
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadOnlyPaths=/etc/winpilot
+ReadWritePaths=/run/winpilot /var/log/winpilot
+RuntimeDirectory=winpilot
+RuntimeDirectoryMode=0770
+LogsDirectory=winpilot
+LogsDirectoryMode=0700
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
