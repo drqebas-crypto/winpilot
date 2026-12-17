@@ -499,8 +499,8 @@ finally:
     d.time.sleep = _orig_sleep
 
 
-# Screenshot storage ACL enforcement, fail-closed. Linux mocks:
-# fake capture image, real POSIX restrict, injected ACL failures.
+# Screenshot storage ACL enforcement, fail-closed. Fake pixels,
+# real platform-specific file permissions, injected ACL failures.
 class _FakeImage:
     size = (4, 3)
     def save(self, path, fmt):
@@ -518,7 +518,8 @@ def _fake_capture(scope, body):
 try:
     d.SHOT_DIR = os.path.join(_shot_tmp, "shots")
     os.makedirs(d.SHOT_DIR)
-    os.chmod(d.SHOT_DIR, 0o755)
+    if os.name != "nt":
+        os.chmod(d.SHOT_DIR, 0o755)
     with open(os.path.join(d.SHOT_DIR, "shot-old.png"), "wb") as f:
         f.write(b"OLD")
     d._capture_image = _fake_capture
@@ -526,10 +527,11 @@ try:
     check("shot success private storage", _r["ok"] is True, str(_r))
     check("shot previous capture deleted",
           not os.path.exists(os.path.join(d.SHOT_DIR, "shot-old.png")))
-    check("shot dir mode 0700",
-          os.stat(d.SHOT_DIR).st_mode & 0o777 == 0o700)
-    check("shot file mode 0600",
-          os.stat(_r["file"]).st_mode & 0o777 == 0o600)
+    if os.name != "nt":
+        check("shot dir mode 0700",
+              os.stat(d.SHOT_DIR).st_mode & 0o777 == 0o700)
+        check("shot file mode 0600",
+              os.stat(_r["file"]).st_mode & 0o777 == 0o600)
     check("shot file content written",
           open(_r["file"], "rb").read() == b"PNGDATA")
 
@@ -604,13 +606,14 @@ try:
           _r["ok"] is False and _calls["capture"] == 0, str(_r))
 
     # POSIX restrict tightens a world-readable file.
-    _loose = os.path.join(_shot_tmp, "loose.png")
-    with open(_loose, "wb") as f:
-        f.write(b"X")
-    os.chmod(_loose, 0o644)
-    _orig_restrict(_loose)
-    check("restrict posix file 0600",
-          os.stat(_loose).st_mode & 0o777 == 0o600)
+    if os.name != "nt":
+        _loose = os.path.join(_shot_tmp, "loose.png")
+        with open(_loose, "wb") as f:
+            f.write(b"X")
+        os.chmod(_loose, 0o644)
+        _orig_restrict(_loose)
+        check("restrict posix file 0600",
+              os.stat(_loose).st_mode & 0o777 == 0o600)
 
     # Windows DACL verification (mocked win32security): current
     # user only passes; another principal or no DACL raises.
@@ -840,9 +843,10 @@ check("D19 thread semaphore bounded", d._THREAD_SEM._value<=16)
 # D05/D25 mode/token/log
 check("D25 mode strip parse", d.mode_from_text("  full \n")=="full")
 with open(d.TOKEN_FILE,"w") as _f: _f.write("t"*48)
-os.chmod(d.TOKEN_FILE,0o644)
-check("D05 world-readable token refused", d.expected_token()=="")
-os.chmod(d.TOKEN_FILE,0o600)
+if os.name != "nt":
+    os.chmod(d.TOKEN_FILE,0o644)
+    check("D05 world-readable token refused", d.expected_token()=="")
+    os.chmod(d.TOKEN_FILE,0o600)
 check("D05 private token accepted", d.expected_token()=="t"*48)
 os.unlink(d.TOKEN_FILE)
 # set_mode atomic from full

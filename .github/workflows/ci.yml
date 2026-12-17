@@ -58,8 +58,8 @@ jobs:
           python3 tests/test_bridge.py
 
   windows-smoke:
-    # Driver imports cleanly without pywinauto installed (Win32 calls
-    # live inside functions), so guard tests run on a bare runner.
+    # The screenshot guard tests use fake pixels but exercise real
+    # Windows file ACLs, which require pywin32.
     # The bridge is Linux-only (AF_UNIX + SO_PEERCRED): it is
     # compile-checked here and its test file must print its
     # explicit SKIP line rather than silently passing.
@@ -76,6 +76,8 @@ jobs:
           python-version: "3.12"
       - name: Compile check
         run: python -m py_compile bridge/winpilot_bridge.py driver/driver.py tests/test_bridge.py tests/test_driver.py scripts/validate_examples.py
+      - name: Install Windows driver requirements
+        run: python -m pip install -r driver/requirements.txt
       - name: Bridge tests explicitly skip on Windows
         shell: pwsh
         run: |
