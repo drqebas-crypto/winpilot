@@ -4,6 +4,39 @@ values). The driver module imports cleanly off Windows: Win32 calls
 live inside functions."""
 import importlib.util, os, sys, tempfile
 
+
+def _use_windows_fixture_owner():
+    """Make this test process create fixtures owned by its user SID.
+
+    An elevated runner can default to the Administrators group as
+    object owner. The production guard intentionally rejects that
+    owner. Change only this test process's default for new files;
+    keep the real DACL path and its independent owner check intact.
+    """
+    import win32api
+    import win32security
+
+    token = win32security.OpenProcessToken(
+        win32api.GetCurrentProcess(),
+        win32security.TOKEN_QUERY | win32security.TOKEN_ADJUST_DEFAULT,
+    )
+    try:
+        user_sid = win32security.GetTokenInformation(
+            token, win32security.TokenUser)[0]
+        win32security.SetTokenInformation(
+            token, win32security.TokenOwner, user_sid)
+        owner_sid = win32security.GetTokenInformation(
+            token, win32security.TokenOwner)
+        if (win32security.ConvertSidToStringSid(owner_sid) !=
+                win32security.ConvertSidToStringSid(user_sid)):
+            raise RuntimeError("Windows test fixture owner did not become the test user")
+    finally:
+        token.Close()
+
+
+if os.name == "nt":
+    _use_windows_fixture_owner()
+
 tmp = tempfile.mkdtemp()
 os.environ["WINPILOT_HOME"] = tmp
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -501,8 +534,8 @@ finally:
     d.time.sleep = _orig_sleep
 
 
-# Screenshot storage ACL enforcement, fail-closed. Linux mocks:
-# fake capture image, real POSIX restrict, injected ACL failures.
+# Screenshot storage ACL enforcement, fail-closed. Fake pixels,
+# real platform-specific file permissions, injected ACL failures.
 class _FakeImage:
     size = (4, 3)
     def save(self, path, fmt):
@@ -520,18 +553,22 @@ def _fake_capture(scope, body):
 try:
     d.SHOT_DIR = os.path.join(_shot_tmp, "shots")
     os.makedirs(d.SHOT_DIR)
-    os.chmod(d.SHOT_DIR, 0o755)
+    if os.name != "nt":
+        os.chmod(d.SHOT_DIR, 0o755)
     with open(os.path.join(d.SHOT_DIR, "shot-old.png"), "wb") as f:
         f.write(b"OLD")
     d._capture_image = _fake_capture
     _r = d.shot({"scope": "screen"})
     check("shot success private storage", _r["ok"] is True, str(_r))
+    if not _r["ok"]:
+        raise AssertionError("Screenshot fixture failed: %s" % _r.get("error", _r))
     check("shot previous capture deleted",
           not os.path.exists(os.path.join(d.SHOT_DIR, "shot-old.png")))
-    check("shot dir mode 0700",
-          os.stat(d.SHOT_DIR).st_mode & 0o777 == 0o700)
-    check("shot file mode 0600",
-          os.stat(_r["file"]).st_mode & 0o777 == 0o600)
+    if os.name != "nt":
+        check("shot dir mode 0700",
+              os.stat(d.SHOT_DIR).st_mode & 0o777 == 0o700)
+        check("shot file mode 0600",
+              os.stat(_r["file"]).st_mode & 0o777 == 0o600)
     check("shot file content written",
           open(_r["file"], "rb").read() == b"PNGDATA")
 
@@ -606,13 +643,14 @@ try:
           _r["ok"] is False and _calls["capture"] == 0, str(_r))
 
     # POSIX restrict tightens a world-readable file.
-    _loose = os.path.join(_shot_tmp, "loose.png")
-    with open(_loose, "wb") as f:
-        f.write(b"X")
-    os.chmod(_loose, 0o644)
-    _orig_restrict(_loose)
-    check("restrict posix file 0600",
-          os.stat(_loose).st_mode & 0o777 == 0o600)
+    if os.name != "nt":
+        _loose = os.path.join(_shot_tmp, "loose.png")
+        with open(_loose, "wb") as f:
+            f.write(b"X")
+        os.chmod(_loose, 0o644)
+        _orig_restrict(_loose)
+        check("restrict posix file 0600",
+              os.stat(_loose).st_mode & 0o777 == 0o600)
 
     # Windows DACL verification (mocked win32security): current
     # user only passes; another principal or no DACL raises.
@@ -845,9 +883,10 @@ check("D19 thread semaphore bounded", d._THREAD_SEM._value<=16)
 # D05/D25 mode/token/log
 check("D25 mode strip parse", d.mode_from_text("  full \n")=="full")
 with open(d.TOKEN_FILE,"w") as _f: _f.write("t"*48)
-os.chmod(d.TOKEN_FILE,0o644)
-check("D05 world-readable token refused", d.expected_token()=="")
-os.chmod(d.TOKEN_FILE,0o600)
+if os.name != "nt":
+    os.chmod(d.TOKEN_FILE,0o644)
+    check("D05 world-readable token refused", d.expected_token()=="")
+    os.chmod(d.TOKEN_FILE,0o600)
 check("D05 private token accepted", d.expected_token()=="t"*48)
 os.unlink(d.TOKEN_FILE)
 # set_mode atomic from full
@@ -935,10 +974,29 @@ try:
     check("D14 launch rate cap", d.launch({"app":"notepad"})["ok"] is False)
 finally:
     d.subprocess.Popen=_orig_popen; d.time.sleep=_orig_sleep3; d._LAUNCH_MONO.clear()
-# D16 dpi failure not cached
-d._SCALE=None
-check("D16 dpi no grab failure uncached", d.dpi_scale()==1.0 and d._SCALE is None)
-check("D16 pywinauto absent degraded flag", d._PYWINAUTO_OK is False)
+# D16: inject the failure modes explicitly. On a Windows runner the
+# native DPI call succeeds and pywinauto is installed for the ACL suite.
+import ctypes as _ctypes
+from types import SimpleNamespace as _SimpleNamespace
+from unittest.mock import patch as _patch
+
+_saved_scale, _saved_scale_mono = d._SCALE, d._SCALE_MONO[:]
+try:
+    d._SCALE = None
+    _bad_user32 = _SimpleNamespace(GetDpiForSystem=lambda: 0)
+    with _patch.object(_ctypes, "windll", _SimpleNamespace(user32=_bad_user32),
+                       create=True):
+        check("D16 dpi no grab failure uncached",
+              d.dpi_scale() == 1.0 and d._SCALE is None)
+finally:
+    d._SCALE, d._SCALE_MONO[:] = _saved_scale, _saved_scale_mono
+
+_no_pywinauto_spec = importlib.util.spec_from_file_location(
+    "winpilot_driver_missing_pywinauto", d.__file__)
+_no_pywinauto = importlib.util.module_from_spec(_no_pywinauto_spec)
+with _patch.dict(sys.modules, {"pywinauto": None}):
+    _no_pywinauto_spec.loader.exec_module(_no_pywinauto)
+check("D16 pywinauto absent degraded flag", _no_pywinauto._PYWINAUTO_OK is False)
 # D17/D21 strict coords/scroll/double
 _orig_vd7=d.virtual_desktop; d.virtual_desktop=lambda: {"x":0,"y":0,"w":1920,"h":1080}
 try:
@@ -1069,7 +1127,6 @@ finally:
 # D28 tabtext walk cap during collection
 _lines,_walked,_trunc=d._tabtext_walk(_FWin("Doc",111,[_FCtrl(("x%d"%i)*2000,ct="Text") for i in range(20)]),111,max_chars=100)
 check("D28 tabtext cap during collection", _trunc and sum(len(x) for x in _lines)<=100+4096+4000)
-
 
 # D29 stale_ref + compact md (2026-12-30)
 try:
