@@ -95,7 +95,7 @@ LOG = os.path.join(HOME, "winpilot.log")
 ACTIVITY = os.path.join(HOME, "winpilot-activity.jsonl")
 MODE_FILE = os.path.join(HOME, "winpilot-mode.txt")
 TOKEN_FILE = os.path.join(HOME, "winpilot-token.txt")
-VERSION = "2.10"
+VERSION = "2.11.0"
 STARTED = time.time()
 CONTROL_VERBS = {
     "/click", "/clickxy", "/move", "/scroll", "/drag", "/type", "/key",
@@ -122,6 +122,88 @@ _SNAPSHOT = {"id": None, "hwnd": None, "title": "", "ts": 0.0,
              "hash": None, "nodes": []}
 _LAST_HASH = {}  # hwnd -> hash of last /controls snapshot
 _LOOP = {"key": None, "hash": None, "count": 0}  # compat; see _LOOP_MAP
+_SNAP_SEQ = [0]
+_SNAP_SEQ_LOCK = threading.Lock()
+_BOOT_ID = uuid.uuid4().hex[:8]
+
+
+def _snap_issue():
+    with _SNAP_SEQ_LOCK:
+        _SNAP_SEQ[0] += 1
+        return _SNAP_SEQ[0]
+
+
+def _snap_last():
+    with _SNAP_SEQ_LOCK:
+        return _SNAP_SEQ[0]
+
+
+def _md_escape(label):
+    t = " ".join(str(label or "").split())
+    if len(t) > 80:
+        t = t[:79] + "\u2026"
+    t = t.replace("*", "\\*")
+    if t[:1] in ("#", "*"):
+        t = "\\" + t
+    return t
+
+
+def _controls_md(resp, interactive_only=False, coords=False):
+    head = "# %s seq=%s hash=%s n=%s" % (
+        _md_escape(resp.get("window")) or "window", resp.get("seq"),
+        resp.get("tree_hash") or resp.get("hash"), resp.get("count"))
+    if resp.get("truncated"):
+        head += " [truncated]"
+    if interactive_only:
+        head += " interactive-only"
+    lines = [head]
+    for c in resp.get("controls") or []:
+        actionable = (c["control_type"] in INTERACTIVE_TYPES
+                      and c["enabled"] and not c["offscreen"])
+        if interactive_only and not actionable:
+            continue
+        label = _md_escape(c["title"]) or _md_escape(c["control_type"]) \
+            or _md_escape(c["class"])
+        badges = []
+        if c["control_type"] == "Edit":
+            badges.append("[edit]")
+        elif actionable:
+            badges.append("[tap]")
+        if c["control_type"] in ("CheckBox", "RadioButton"):
+            badges.append("[check]")
+        if not c["enabled"]:
+            badges.append("[disabled]")
+        if c["offscreen"]:
+            badges.append("[offscreen]")
+        if c["title"] == "[password]":
+            badges.append("[password]")
+        ref = "**[e%d]**" % c["index"] if actionable else "[e%d]" % c["index"]
+        line = "%s %s (%s)" % (ref, label, c["control_type"] or "node")
+        if badges:
+            line += " " + " ".join(badges)
+        if coords:
+            line += " @%d,%d,%d,%d" % tuple(c["rect"])
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _stale_ref(reason, seq, tree_hash, fresh, idx, legacy,
+               fresh_error=None):
+    target = None
+    if fresh is not None:
+        ctrls = fresh.get("controls") or []
+        if 0 <= idx < len(ctrls):
+            target = {"index": idx, "title": ctrls[idx]["title"]}
+    out = {"ok": False, "error": "stale_ref", "reason": reason,
+           "not_dispatched": True,
+           "legacy_error": legacy,
+           "decided_from": {"seq": seq, "tree_hash": tree_hash},
+           "fresh": fresh, "target_now": target, "_status": 409}
+    if fresh_error:
+        out["fresh_error"] = fresh_error
+    return out
+
+
 INTERACTIVE_TYPES = {
     "Button", "Edit", "CheckBox", "RadioButton", "ComboBox", "ListItem",
     "MenuItem", "TabItem", "Hyperlink", "TreeItem", "Slider", "Spinner",
@@ -1075,11 +1157,20 @@ def _walk_controls(spec, hwnd, limit, interactive, deadline_s=5.0,
     return out, nodes, walked, truncated
 
 
+def _fmt_opts(body):
+    fmt = body.get("format")
+    if fmt is not None and fmt not in ("md", "json"):
+        raise PreInputError("format must be md or json")
+    return fmt, _strict_bool(body, "interactive_only", False), \
+        _strict_bool(body, "coords", False)
+
+
 def controls(body):
     try:
         window = _require_str(body, "window").strip()
         limit = _strict_int(body, "limit", 200, 1, 500)
         interactive = _strict_bool(body, "interactive", False)
+        fmt, inter_only, coords = _fmt_opts(body)
         spec = find_window_spec(window)
     except PreInputError as e:
         return _refuse(str(e))
@@ -1088,20 +1179,27 @@ def controls(body):
     hwnd = _window_hwnd(spec)
     if not _hwnd_alive(hwnd):
         return _refuse("window is gone (dead hwnd)")
-    title = _spec_title(spec)
+    return _take_snapshot(spec, hwnd, _spec_title(spec), limit,
+                          interactive, fmt, inter_only, coords)
+
+
+def _take_snapshot(spec, hwnd, title, limit, interactive,
+                   fmt=None, inter_only=False, coords=False):
     started = time.monotonic()
     out, nodes, walked, truncated = _walk_controls(
         spec, hwnd, limit, interactive)
     if out is None:
-        return _refuse("window closed during tree walk")
+        return None
     snap_hash = hashlib.sha256(json.dumps(
         [hwnd, [(n["title"], n["control_type"], n["class"],
                  n["enabled"], n["rect"]) for n in out]],
         ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
     snap_id = uuid.uuid4().hex
+    seq = _snap_issue()
     snap = {"id": snap_id, "hwnd": hwnd, "title": title,
             "ts": time.time(), "ts_mono": time.monotonic(),
-            "hash": snap_hash, "nodes": nodes,
+            "hash": snap_hash, "nodes": nodes, "spec": spec,
+            "limit": limit, "truncated": truncated, "seq": seq,
             "interactive": interactive}
     _SNAPSHOT.update(snap)
     _SNAPSHOTS[snap_id] = snap
@@ -1113,11 +1211,33 @@ def controls(body):
     while len(_SNAPSHOTS) > 8:
         _SNAPSHOTS.pop(next(iter(_SNAPSHOTS)))
     _LAST_HASH[hwnd] = snap_hash
-    return {"ok": True, "snapshot": snap_id, "hwnd": hwnd,
-            "window": title, "hash": snap_hash, "count": len(out),
+    resp = {"ok": True, "snapshot": snap_id, "hwnd": hwnd,
+            "window": title, "hash": snap_hash, "tree_hash": snap_hash,
+            "seq": seq, "boot_id": _BOOT_ID,
+            "taken_ms": int(time.time() * 1000),
+            "count": len(out),
             "walked": walked, "truncated": truncated,
             "walk_ms": int((time.monotonic() - started) * 1000),
             "controls": out}
+    if fmt == "md":
+        resp["md"] = _controls_md(resp, inter_only, coords)
+    return resp
+
+
+def _fresh_for(snap, fmt=None, inter_only=False, coords=False):
+    """Fresh snapshot of the same window, or None if it is gone."""
+    spec = snap.get("spec")
+    if spec is None:
+        try:
+            spec = find_window_spec(snap.get("title") or "")
+        except Exception:
+            spec = None
+    if spec is None or not _hwnd_alive(snap["hwnd"]):
+        return None
+    return _take_snapshot(spec, snap["hwnd"], snap.get("title") or "",
+                          snap.get("limit", 200),
+                          snap.get("interactive", False),
+                          fmt, inter_only, coords)
 
 
 def _loop_guard(key, hwnd):
@@ -1175,22 +1295,71 @@ def click(body):
             return _refuse("send either snapshot/index or window/control")
         if not isinstance(body["snapshot"], str) or not _is_int(body["index"]):
             return _refuse("snapshot must be string, index strict integer")
+        try:
+            fmt, inter_only, coords = _fmt_opts(body)
+        except PreInputError as e:
+            return _refuse(str(e))
+        idx = body["index"]
+        caller_seq = body.get("seq") if _is_int(body.get("seq")) else None
         snap = _SNAPSHOTS.get(body["snapshot"])
         if snap is None and body["snapshot"] == _SNAPSHOT.get("id"):
             snap = _SNAPSHOT
         if snap is None:
-            return _refuse("stale snapshot; take a fresh /controls")
+            fresh = None
+            hint = body.get("window_hint")
+            if isinstance(hint, str) and hint.strip():
+                try:
+                    spec = find_window_spec(hint.strip())
+                except Exception:
+                    spec = None
+                if spec is not None:
+                    fresh = _take_snapshot(
+                        spec, _window_hwnd(spec), _spec_title(spec),
+                        200, False, fmt, inter_only, coords)
+            return _stale_ref("unknown_snapshot", caller_seq,
+                              body.get("tree_hash"), fresh, idx,
+                              "stale snapshot; take a fresh /controls",
+                              None if fresh else
+                              "stale snapshot; take a fresh /controls")
         ts_mono = snap.get("ts_mono")
         expired = (time.monotonic() - ts_mono > 15) if ts_mono else \
             (time.time() - snap.get("ts", 0) > 15)
         if expired:
-            return _refuse("snapshot expired; take a fresh /controls")
+            fresh = _fresh_for(snap, fmt, inter_only, coords)
+            return _stale_ref("expired", caller_seq, snap.get("hash"),
+                              fresh, idx,
+                              "snapshot expired; take a fresh /controls",
+                              None if fresh else
+                              "snapshot expired; window gone")
         hwnd = snap["hwnd"]
         if not _hwnd_alive(hwnd):
-            return _refuse("window is gone (dead hwnd)")
-        idx = body["index"]
+            return _stale_ref("element_gone", caller_seq,
+                              snap.get("hash"), None, idx,
+                              "window is gone (dead hwnd)",
+                              "window is gone (dead hwnd)")
+        if caller_seq is not None and (
+                body.get("boot_id") not in (None, _BOOT_ID)
+                or caller_seq < snap.get("seq", caller_seq)):
+            fresh = _fresh_for(snap, fmt, inter_only, coords)
+            return _stale_ref("seq_behind", caller_seq, snap.get("hash"),
+                              fresh, idx, "stale snapshot",
+                              None if fresh else "window gone")
         if not (0 <= idx < len(snap["nodes"])):
             return _refuse("index out of range")
+        # Tree re-hash: silent drift since the snapshot refuses with
+        # the re-walk as fresh; truncated-flip cannot prove sameness.
+        fresh = _fresh_for(snap, fmt, inter_only, coords)
+        if fresh is None:
+            return _stale_ref("element_gone", caller_seq,
+                              snap.get("hash"), None, idx,
+                              "window closed during tree walk",
+                              "window closed during tree walk")
+        if fresh["hash"] != snap.get("hash") or \
+                fresh["truncated"] != snap.get("truncated", False):
+            return _stale_ref("hash_mismatch", caller_seq,
+                              snap.get("hash"), fresh, idx,
+                              "stale snapshot; take a fresh /controls")
+        snap = _SNAPSHOTS.get(fresh["snapshot"], snap)
         node = snap["nodes"][idx]
         # Revalidate live element / rect before focus or input.
         rect = node["rect"]
@@ -1208,7 +1377,11 @@ def click(body):
             except PreInputError:
                 raise
             except Exception:
-                return _refuse("control no longer live; fresh snapshot")
+                fresh2 = _fresh_for(snap, fmt, inter_only, coords)
+                return _stale_ref("element_gone", caller_seq,
+                                  snap.get("hash"), fresh2, idx,
+                                  "control no longer live; fresh snapshot",
+                                  None if fresh2 else "window gone")
         if rect[2] <= rect[0] or rect[3] <= rect[1]:
             return _refuse("control rect empty")
         cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2

@@ -888,6 +888,48 @@ finally:
     b.http.client.HTTPConnection = _real_conn
 b.upstream = fake_upstream
 
+
+# B29 stale_ref/md bridge validation (2026-12-30)
+check("B29 win_tree format md validates",
+      b.validate("win_tree", {"window":"N","format":"md"}) is None)
+check("B29 win_tree bad format refused",
+      b.validate("win_tree", {"window":"N","format":"yaml"}) is not None)
+check("B29 build_payload carries format",
+      b.build_payload("win_tree", {"window":"N","format":"md"})[1].get("format")=="md")
+_fresh={"ok":True,"snapshot":"s2","hwnd":1,"window":"N","hash":"abc",
+        "tree_hash":"abc","seq":7,"boot_id":"b1","count":1,"walked":1,
+        "truncated":False,"walk_ms":1,
+        "controls":[{"index":0,"title":"Send","control_type":"Button",
+                     "class":"Btn","enabled":True,"offscreen":False,
+                     "rect":[0,0,10,10]}]}
+check("B29 receipt md required when format md",
+      b.receipt_ok("win_tree", {"window":"N","format":"md"}, dict(_fresh)) is False
+      and b.receipt_ok("win_tree", {"window":"N","format":"md"},
+                       dict(_fresh, md="# N")) is True)
+check("B29 receipt tree_hash mismatch rejected",
+      b.receipt_ok("win_tree", {"window":"N"},
+                   dict(_fresh, tree_hash="zzz")) is False)
+_env,_may=b._classify("win_click", {"node_id":0}, 409,
+    {"ok":False,"error":"stale_ref","reason":"hash_mismatch",
+     "not_dispatched":True,
+     "decided_from":{"seq":6,"tree_hash":"old"},"fresh":_fresh,
+     "target_now":{"index":0,"title":"Send"}}, True, "rid")
+check("B29 classify stale_ref not_sent+fresh forwarded",
+      _env["outcome"]=="not_sent" and _env["reason"]=="stale_snapshot"
+      and _env["data"]["stale_ref"]["not_dispatched"] is True
+      and _env["data"]["stale_ref"]["fresh"]["seq"]==7 and _may is False,
+      str(_env)[:200])
+_env3,_=b._classify("win_click", {"node_id":0}, 409,
+    {"ok":False,"error":"stale_ref","reason":"hash_mismatch",
+     "fresh":_fresh}, True, "rid")
+check("B29 stale_ref without not_dispatched fail-closed",
+      _env3["reason"]=="driver_error", str(_env3)[:160])
+_env2,_=b._classify("win_click", {"node_id":0}, 409,
+    {"ok":False,"error":"stale_ref","reason":"hash_mismatch",
+     "fresh":{"bogus":1}}, True, "rid")
+check("B29 malformed fresh fail-closed driver_error",
+      _env2["reason"]=="driver_error", str(_env2)[:160])
+
 failed = [r for r in results if not r[1]]
 if __name__ == "__main__":
     print(f"{len(results) - len(failed)}/{len(results)} passed")

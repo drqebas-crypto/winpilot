@@ -155,7 +155,7 @@ _client_sem = threading.BoundedSemaphore(MAX_CLIENT_THREADS)
 
 TOOLS = {
     "win_status":    {"scope": "win:read",    "route": "/health",   "method": "GET", "props": {}},
-    "win_tree":      {"scope": "win:read",    "route": "/controls", "props": {"window": str, "max_nodes": int}, "required": ["window"]},
+    "win_tree":      {"scope": "win:read",    "route": "/controls", "props": {"window": str, "max_nodes": int, "format": str, "interactive_only": bool, "coords": bool}, "required": ["window"]},
     "win_screenshot":{"scope": "win:read",    "route": "/shot",     "props": {"scope": str, "window": str, "region": list}, "required": ["scope"]},
     "win_tabtext":   {"scope": "win:read",    "route": "/tabtext",  "props": {"window": str, "max_chars": int}, "required": ["window"]},
     "win_click":     {"scope": "win:control", "route": "/click",    "props": {"window": str, "node_id": int, "x": int, "y": int, "button": str}},
@@ -473,6 +473,8 @@ def validate(tool, args):
     if tool == "win_tree":
         if "max_nodes" in args and not (1 <= args["max_nodes"] <= 500):
             return "argument max_nodes 1..500"
+        if args.get("format") not in (None, "md", "json"):
+            return "argument format must be md or json"
     if tool == "win_tabtext":
         if "max_chars" in args and not (100 <= args["max_chars"] <= 20000):
             return "argument max_chars 100..20000"
@@ -553,8 +555,12 @@ def build_payload(tool, args):
     if tool == "win_status":
         return "/health", None
     if tool == "win_tree":
-        return "/controls", {"window": args["window"],
-                             "limit": args.get("max_nodes", 200)}
+        payload = {"window": args["window"],
+                   "limit": args.get("max_nodes", 200)}
+        for k in ("format", "interactive_only", "coords"):
+            if k in args:
+                payload[k] = args[k]
+        return "/controls", payload
     if tool == "win_screenshot":
         payload = {"scope": args["scope"]}
         if args["scope"] == "window":
@@ -567,8 +573,15 @@ def build_payload(tool, args):
                             "max_chars": args.get("max_chars", 8000)}
     if tool == "win_click":
         if "node_id" in args:
-            return "/click", {"snapshot": args["_snapshot"],
-                              "index": args["node_id"], "button": "left"}
+            payload = {"snapshot": args["_snapshot"],
+                       "index": args["node_id"], "button": "left"}
+            for src, dst in (("_seq", "seq"), ("_boot_id", "boot_id"),
+                             ("_tree_hash", "tree_hash"),
+                             ("_window_hint", "window_hint"),
+                             ("_format", "format")):
+                if args.get(src) is not None:
+                    payload[dst] = args[src]
+            return "/click", payload
         payload = {"x": args["x"], "y": args["y"],
                    "button": args.get("button", "left")}
         if "window" in args:
@@ -761,6 +774,19 @@ def receipt_ok(tool, args, data):
                             and not isinstance(v, bool)
                             for v in rect)):
                 return False
+        if "seq" in data and not (_int_field(data, "seq")
+                                  and data["seq"] >= 1):
+            return False
+        if "boot_id" in data and not (isinstance(data["boot_id"], str)
+                                      and data["boot_id"]):
+            return False
+        if "tree_hash" in data and data["tree_hash"] != data["hash"]:
+            return False
+        if args.get("format") == "md":
+            if not isinstance(data.get("md"), str) or not data["md"]:
+                return False
+        elif "md" in data and not isinstance(data["md"], str):
+            return False
         return True
     if tool == "win_screenshot":
         return isinstance(data.get("file"), str) and bool(data["file"]) \
@@ -836,6 +862,9 @@ def store_snapshot(caller, args, data):
             "count": len(data["controls"]),
             "window_title": data.get("window") or "",
             "requested_window": args.get("window") or "",
+            "seq": data.get("seq"), "boot_id": data.get("boot_id"),
+            "tree_hash": data.get("tree_hash") or data.get("hash"),
+            "format": args.get("format"),
         }
         # Bound the map: callers come from config, but prune stale.
         stale = [c for c, s in _snapshots.items()
@@ -921,6 +950,11 @@ def handle(req):
                           "no fresh snapshot for this caller/window; "
                           "call win_tree first")
         dispatch_args["_snapshot"] = snap["id"]
+        dispatch_args["_seq"] = snap.get("seq")
+        dispatch_args["_boot_id"] = snap.get("boot_id")
+        dispatch_args["_tree_hash"] = snap.get("tree_hash")
+        dispatch_args["_window_hint"] = snap.get("window_title")
+        dispatch_args["_format"] = snap.get("format")
     # Rate limit: sliding 60s window per caller+device, counted
     # after policy+schema+snapshot checks pass. Busy/offline/
     # executed attempts count; refusals above do not.
@@ -1003,6 +1037,35 @@ def _classify(tool, args, status, data, is_control, request_id):
     idle = data.get("idle_ms")
     fr = data.get("focus_restored")
     fr = fr if isinstance(fr, bool) else None
+    if status == 409 and data.get("error") == "stale_ref":
+        fresh = data.get("fresh")
+        fresh_ok = fresh is None or (
+            isinstance(fresh, dict) and fresh.get("ok") is True
+            and isinstance(fresh.get("controls"), list)
+            and isinstance(fresh.get("snapshot"), str)
+            and _int_field(fresh, "seq")
+            and isinstance(fresh.get("boot_id"), str)
+            and isinstance(fresh.get("hash"), str)
+            and fresh.get("tree_hash") == fresh.get("hash")
+            and _int_field(fresh, "count")
+            and fresh["count"] == len(fresh["controls"]))
+        if not fresh_ok or data.get("not_dispatched") is not True \
+                or data.get("reason") not in (
+                "hash_mismatch", "expired", "unknown_snapshot",
+                "element_gone", "seq_behind"):
+            return envelope("not_sent", "driver_error",
+                            {"error": "malformed stale_ref receipt"},
+                            focus_restored=fr, idle_ms=idle,
+                            request_id=request_id), False
+        return envelope("not_sent", "stale_snapshot",
+                        {"stale_ref": {
+                            "reason": data["reason"],
+                            "not_dispatched": True,
+                            "decided_from": data.get("decided_from"),
+                            "fresh": fresh,
+                            "target_now": data.get("target_now")}},
+                        focus_restored=fr, idle_ms=idle,
+                        request_id=request_id), False
     if status == 409:
         reason = data.get("reason")
         if reason == "user_active" or data.get("error") == "USER_ACTIVE":

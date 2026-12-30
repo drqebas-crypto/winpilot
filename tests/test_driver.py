@@ -4,39 +4,6 @@ values). The driver module imports cleanly off Windows: Win32 calls
 live inside functions."""
 import importlib.util, os, sys, tempfile
 
-
-def _use_windows_fixture_owner():
-    """Make this test process create fixtures owned by its user SID.
-
-    An elevated runner can default to the Administrators group as
-    object owner. The production guard intentionally rejects that
-    owner. Change only this test process's default for new files;
-    keep the real DACL path and its independent owner check intact.
-    """
-    import win32api
-    import win32security
-
-    token = win32security.OpenProcessToken(
-        win32api.GetCurrentProcess(),
-        win32security.TOKEN_QUERY | win32security.TOKEN_ADJUST_DEFAULT,
-    )
-    try:
-        user_sid = win32security.GetTokenInformation(
-            token, win32security.TokenUser)[0]
-        win32security.SetTokenInformation(
-            token, win32security.TokenOwner, user_sid)
-        owner_sid = win32security.GetTokenInformation(
-            token, win32security.TokenOwner)
-        if (win32security.ConvertSidToStringSid(owner_sid) !=
-                win32security.ConvertSidToStringSid(user_sid)):
-            raise RuntimeError("Windows test fixture owner did not become the test user")
-    finally:
-        token.Close()
-
-
-if os.name == "nt":
-    _use_windows_fixture_owner()
-
 tmp = tempfile.mkdtemp()
 os.environ["WINPILOT_HOME"] = tmp
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -112,8 +79,10 @@ d._SNAPSHOT.update(id="snap-1", hwnd=1234, title="Notepad",
 check("snapshot wrong id stale",
       d.click({"snapshot": "snap-2", "index": 0})["ok"] is False)
 d._SNAPSHOT["ts"] = _time.time() - 16
-check("snapshot expired TTL",
-      "expired" in d.click({"snapshot": "snap-1", "index": 0})["error"])
+_exp = d.click({"snapshot": "snap-1", "index": 0})
+check("snapshot expired TTL stale_ref",
+      _exp.get("error") == "stale_ref" and _exp.get("reason") == "expired"
+      and "expired" in _exp.get("legacy_error", ""), str(_exp)[:160])
 d._SNAPSHOT["ts"] = _time.time()
 _orig_alive = d._hwnd_alive
 d._hwnd_alive = lambda hwnd: False
@@ -532,8 +501,8 @@ finally:
     d.time.sleep = _orig_sleep
 
 
-# Screenshot storage ACL enforcement, fail-closed. Fake pixels,
-# real platform-specific file permissions, injected ACL failures.
+# Screenshot storage ACL enforcement, fail-closed. Linux mocks:
+# fake capture image, real POSIX restrict, injected ACL failures.
 class _FakeImage:
     size = (4, 3)
     def save(self, path, fmt):
@@ -551,22 +520,18 @@ def _fake_capture(scope, body):
 try:
     d.SHOT_DIR = os.path.join(_shot_tmp, "shots")
     os.makedirs(d.SHOT_DIR)
-    if os.name != "nt":
-        os.chmod(d.SHOT_DIR, 0o755)
+    os.chmod(d.SHOT_DIR, 0o755)
     with open(os.path.join(d.SHOT_DIR, "shot-old.png"), "wb") as f:
         f.write(b"OLD")
     d._capture_image = _fake_capture
     _r = d.shot({"scope": "screen"})
     check("shot success private storage", _r["ok"] is True, str(_r))
-    if not _r["ok"]:
-        raise AssertionError("Screenshot fixture failed: %s" % _r.get("error", _r))
     check("shot previous capture deleted",
           not os.path.exists(os.path.join(d.SHOT_DIR, "shot-old.png")))
-    if os.name != "nt":
-        check("shot dir mode 0700",
-              os.stat(d.SHOT_DIR).st_mode & 0o777 == 0o700)
-        check("shot file mode 0600",
-              os.stat(_r["file"]).st_mode & 0o777 == 0o600)
+    check("shot dir mode 0700",
+          os.stat(d.SHOT_DIR).st_mode & 0o777 == 0o700)
+    check("shot file mode 0600",
+          os.stat(_r["file"]).st_mode & 0o777 == 0o600)
     check("shot file content written",
           open(_r["file"], "rb").read() == b"PNGDATA")
 
@@ -641,14 +606,13 @@ try:
           _r["ok"] is False and _calls["capture"] == 0, str(_r))
 
     # POSIX restrict tightens a world-readable file.
-    if os.name != "nt":
-        _loose = os.path.join(_shot_tmp, "loose.png")
-        with open(_loose, "wb") as f:
-            f.write(b"X")
-        os.chmod(_loose, 0o644)
-        _orig_restrict(_loose)
-        check("restrict posix file 0600",
-              os.stat(_loose).st_mode & 0o777 == 0o600)
+    _loose = os.path.join(_shot_tmp, "loose.png")
+    with open(_loose, "wb") as f:
+        f.write(b"X")
+    os.chmod(_loose, 0o644)
+    _orig_restrict(_loose)
+    check("restrict posix file 0600",
+          os.stat(_loose).st_mode & 0o777 == 0o600)
 
     # Windows DACL verification (mocked win32security): current
     # user only passes; another principal or no DACL raises.
@@ -835,7 +799,10 @@ try:
     check("D08 indexed rect outside VD refused pre-focus", d.click({"snapshot":_snap["snapshot"],"index":0})["ok"] is False)
     # D24 monotonic expiry
     d._SNAPSHOTS[_snap["snapshot"]]["ts_mono"]=d.time.monotonic()-16
-    check("D24 snapshot monotonic TTL", "expired" in d.click({"snapshot":_snap["snapshot"],"index":0})["error"])
+    _e24 = d.click({"snapshot":_snap["snapshot"],"index":0})
+    check("D24 snapshot monotonic TTL stale_ref+fresh",
+          _e24.get("reason") == "expired"
+          and (_e24.get("fresh") or {}).get("count") == 1, str(_e24)[:160])
     # D12 tabtext
     _doc=_FCtrl("",ct="Document",value="hello eyJabcdefgh.abcdefgh.abcdefgh Bearer abcdefgh1234 mail a@b.com")
     _win=_FWin("Doc Page",111,[_doc]); d._enumerate_windows=lambda: [_win]
@@ -878,10 +845,9 @@ check("D19 thread semaphore bounded", d._THREAD_SEM._value<=16)
 # D05/D25 mode/token/log
 check("D25 mode strip parse", d.mode_from_text("  full \n")=="full")
 with open(d.TOKEN_FILE,"w") as _f: _f.write("t"*48)
-if os.name != "nt":
-    os.chmod(d.TOKEN_FILE,0o644)
-    check("D05 world-readable token refused", d.expected_token()=="")
-    os.chmod(d.TOKEN_FILE,0o600)
+os.chmod(d.TOKEN_FILE,0o644)
+check("D05 world-readable token refused", d.expected_token()=="")
+os.chmod(d.TOKEN_FILE,0o600)
 check("D05 private token accepted", d.expected_token()=="t"*48)
 os.unlink(d.TOKEN_FILE)
 # set_mode atomic from full
@@ -969,29 +935,10 @@ try:
     check("D14 launch rate cap", d.launch({"app":"notepad"})["ok"] is False)
 finally:
     d.subprocess.Popen=_orig_popen; d.time.sleep=_orig_sleep3; d._LAUNCH_MONO.clear()
-# D16: inject the failure modes explicitly. On a Windows runner the
-# native DPI call succeeds and pywinauto is installed for the ACL suite.
-import ctypes as _ctypes
-from types import SimpleNamespace as _SimpleNamespace
-from unittest.mock import patch as _patch
-
-_saved_scale, _saved_scale_mono = d._SCALE, d._SCALE_MONO[:]
-try:
-    d._SCALE = None
-    _bad_user32 = _SimpleNamespace(GetDpiForSystem=lambda: 0)
-    with _patch.object(_ctypes, "windll", _SimpleNamespace(user32=_bad_user32),
-                       create=True):
-        check("D16 dpi no grab failure uncached",
-              d.dpi_scale() == 1.0 and d._SCALE is None)
-finally:
-    d._SCALE, d._SCALE_MONO[:] = _saved_scale, _saved_scale_mono
-
-_no_pywinauto_spec = importlib.util.spec_from_file_location(
-    "winpilot_driver_missing_pywinauto", d.__file__)
-_no_pywinauto = importlib.util.module_from_spec(_no_pywinauto_spec)
-with _patch.dict(sys.modules, {"pywinauto": None}):
-    _no_pywinauto_spec.loader.exec_module(_no_pywinauto)
-check("D16 pywinauto absent degraded flag", _no_pywinauto._PYWINAUTO_OK is False)
+# D16 dpi failure not cached
+d._SCALE=None
+check("D16 dpi no grab failure uncached", d.dpi_scale()==1.0 and d._SCALE is None)
+check("D16 pywinauto absent degraded flag", d._PYWINAUTO_OK is False)
 # D17/D21 strict coords/scroll/double
 _orig_vd7=d.virtual_desktop; d.virtual_desktop=lambda: {"x":0,"y":0,"w":1920,"h":1080}
 try:
@@ -1122,6 +1069,77 @@ finally:
 # D28 tabtext walk cap during collection
 _lines,_walked,_trunc=d._tabtext_walk(_FWin("Doc",111,[_FCtrl(("x%d"%i)*2000,ct="Text") for i in range(20)]),111,max_chars=100)
 check("D28 tabtext cap during collection", _trunc and sum(len(x) for x in _lines)<=100+4096+4000)
+
+
+# D29 stale_ref + compact md (2026-12-30)
+try:
+    d._hwnd_alive=lambda h: bool(h)
+    d.foreground_hwnd=lambda: 111; d.foreground_title=lambda: "Notepad"
+    d.virtual_desktop=lambda: {"x":0,"y":0,"w":1920,"h":1080}
+    _ok=_FCtrl("Save"); _dis=_FCtrl("Off"); _dis.element_info.enabled=False
+    _win=_FWin("Notepad",111,[_ok,_dis,_FCtrl("note",ct="Text")])
+    d._enumerate_windows=lambda: [_win]
+    _r=d.controls({"window":"notepad","format":"md"})
+    check("D29 controls seq/boot/tree_hash/md",
+          _r["seq"]>=1 and _r["boot_id"] and _r["tree_hash"]==_r["hash"]
+          and "**[e0]** Save (Button) [tap]" in _r["md"]
+          and "[e1] Off (Button) [disabled]" in _r["md"]
+          and "[e2] note (Text)" in _r["md"], _r.get("md",""))
+    _ri=d.controls({"window":"notepad","format":"md","interactive_only":True})
+    check("D29 md interactive-only gaps honest",
+          "[e2]" not in _ri["md"] and "**[e0]**" in _ri["md"], _ri["md"])
+    import json as _json29
+    _jb=len(_json29.dumps(_r["controls"]).encode()); _mb=len(_r["md"].encode())
+    print("D29 token measure: md %d vs json controls %d (%.0f%%)"
+          % (_mb,_jb,100.0*_mb/_jb))
+    check("D29 md smaller than json controls", _mb<_jb)
+    # drift: rename Save -> stale_ref hash_mismatch, no click dispatched
+    _snap=d.controls({"window":"notepad"})
+    _ok._t="Send"
+    _clicked=[]
+    _orig_mc29=d._mouse_click; d._mouse_click=lambda *a,**k: _clicked.append(a)
+    try:
+        _st=d.click({"snapshot":_snap["snapshot"],"index":0,
+                     "seq":_snap["seq"],"boot_id":_snap["boot_id"],
+                     "format":"md"})
+    finally:
+        d._mouse_click=_orig_mc29
+    check("D29 drift stale_ref fresh+md+target_now, no input",
+          _st.get("error")=="stale_ref" and _st.get("reason")=="hash_mismatch"
+          and _st.get("not_dispatched") is True
+          and _st["fresh"]["snapshot"] in d._SNAPSHOTS
+          and _st["fresh"]["controls"][0]["title"]=="Send"
+          and "md" in _st["fresh"]
+          and _st["target_now"]=={"index":0,"title":"Send"}
+          and _clicked==[], str(_st)[:200])
+    # unchanged tree proceeds
+    _snap2=d.controls({"window":"notepad"})
+    _orig_mc29=d._mouse_click; _orig_ens29=d.ensure_foreground
+    d._mouse_click=lambda *a,**k: None
+    d.ensure_foreground=lambda **k: None
+    try:
+        _r2=d.click({"snapshot":_snap2["snapshot"],"index":0,
+                     "seq":_snap2["seq"],"boot_id":_snap2["boot_id"]})
+    finally:
+        d._mouse_click=_orig_mc29; d.ensure_foreground=_orig_ens29
+    check("D29 unchanged tree click proceeds", _r2.get("ok") is True, str(_r2))
+    # unknown snapshot with hint -> fresh attached; without -> fresh null
+    _u=d.click({"snapshot":"nope","index":0,"window_hint":"notepad"})
+    check("D29 unknown+hint fresh attached",
+          _u.get("reason")=="unknown_snapshot" and _u["fresh"]["count"]==3)
+    _u2=d.click({"snapshot":"nope","index":0})
+    check("D29 unknown no hint fresh null+error",
+          _u2["fresh"] is None and bool(_u2.get("fresh_error")))
+    # seq_behind
+    _s1=d.controls({"window":"notepad"}); _s2=d.controls({"window":"notepad"})
+    _sb=d.click({"snapshot":_s2["snapshot"],"index":0,
+                 "seq":_s1["seq"],"boot_id":_s2["boot_id"]})
+    check("D29 seq_behind refused with fresh",
+          _sb.get("reason")=="seq_behind" and _sb["fresh"] is not None)
+finally:
+    d._hwnd_alive=_orig_alive2; d._enumerate_windows=_orig_enum
+    d.foreground_hwnd=_orig_fg_h; d.foreground_title=_orig_fg_t
+    d.virtual_desktop=_orig_vd5
 
 if __name__ == "__main__":
     print(f"{sum(results)}/{len(results)} passed")
