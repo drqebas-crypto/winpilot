@@ -834,6 +834,48 @@ check("envelope status geometry forwarded, focus null",
       and env["data"].get("virtual_desktop", {}).get("w") == 3840
       and env["data"].get("degraded") is False, json.dumps(env))
 
+# Read-back receipt validation (driver 2.12.5 four states).
+_rb_base = {"ok": True, "chars": 2, "focus_restored": True,
+            "expected_len": 2}
+for _status, _obs, _want in [
+        ("matched", 2, True), ("mismatch", 5, True),
+        ("skipped_sensitive", None, True),
+        ("unsupported", None, True),
+        ("match", 2, False), ("unknown", None, False),
+        ("matched", None, False), ("unsupported", 2, False),
+        ("skipped_sensitive", 2, False)]:
+    _d = dict(_rb_base, readback_status=_status, observed_len=_obs)
+    check("readback receipt %s/%s" % (_status, _obs),
+          b.receipt_ok("win_type", {"text": "hi"}, _d) is _want)
+_d = dict(_rb_base, readback_status="matched", observed_len=2,
+          expected_len=3)
+check("readback receipt expected_len mismatch refused",
+      b.receipt_ok("win_type", {"text": "hi"}, _d) is False)
+check("readback repaired_len accepted",
+      b.receipt_ok("win_type", {"text": "hi"},
+                   dict(_rb_base, readback_status="matched",
+                        observed_len=2,
+                        readback_repaired_len=1)) is True)
+check("readback repaired_len oversize refused",
+      b.receipt_ok("win_type", {"text": "hi"},
+                   dict(_rb_base, readback_status="matched",
+                        observed_len=2,
+                        readback_repaired_len=3)) is False)
+check("readback receipt absent still accepted (mixed version)",
+      b.receipt_ok("win_type", {"text": "hi"},
+                   {"ok": True, "chars": 2,
+                    "focus_restored": True}) is True)
+check("validate win_type control ok",
+      b.validate("win_type", {"text": "hi", "window": "N",
+                              "control": "Edit"}) is None)
+check("validate win_type control bad refused",
+      b.validate("win_type", {"text": "hi", "control": ""}) is not None)
+_route, _payload = b.build_payload(
+    "win_type", {"text": "hi", "window": "N", "control": "Edit"})
+check("win_type payload carries control",
+      _route == "/type" and _payload.get("control") == "Edit"
+      and _payload.get("window") == "N")
+
 # Hostile coords / bounds.
 check("validate huge coord refused",
       b.validate("win_click", {"x": 10**30, "y": 0}) is not None)
@@ -930,7 +972,49 @@ _env2,_=b._classify("win_click", {"node_id":0}, 409,
 check("B29 malformed fresh fail-closed driver_error",
       _env2["reason"]=="driver_error", str(_env2)[:160])
 
-failed = [r for r in results if not r[1]]
+# --- V1: latched stop, identity drift, budget, caller identity -----------
+_e, _m = b._classify("win_click", {"node_id": 0}, 409,
+                     {"ok": False, "error": "not_sent",
+                      "reason": "emergency_stop",
+                      "latched_at": "2026-12-30T15:00:00+0300"},
+                     True, "rid")
+check("V1 emergency stop is not_sent and never may-have-executed",
+      _e["outcome"] == "not_sent" and _e["reason"] == "emergency_stop"
+      and _m is False)
+_e, _m = b._classify("win_click", {"node_id": 0}, 409,
+                     {"ok": False, "error": "not_sent",
+                      "reason": "target_changed", "not_dispatched": True,
+                      "decided_from": {"seq": 3, "tree_hash": "h"}},
+                     True, "rid")
+check("V1 target drift is not_sent",
+      _e["outcome"] == "not_sent" and _e["reason"] == "target_changed"
+      and _m is False)
+_e, _m = b._classify("win_click", {"node_id": 0}, 504,
+                     {"ok": False, "error": "unknown",
+                      "reason": "budget_exceeded", "budget_ms": 8000},
+                     True, "rid")
+check("V1 budget overrun is unknown with the reason named",
+      _e["outcome"] == "unknown" and _e["reason"] == "budget_exceeded")
+
+# The caller identity really is sent as a header on the driver request.
+_h = b._driver_headers("t" * 32, "agent")
+check("V1 caller identity is sent as a driver header",
+      _h.get("X-Driver-Caller") == "agent")
+check("V1 no caller header without a caller",
+      "X-Driver-Caller" not in b._driver_headers("t" * 32, ""))
+check("V1 caller header refuses a malformed label",
+      "X-Driver-Caller" not in b._driver_headers("t" * 32, "bad caller!"))
+b._set_caller("agent")
+check("V1 caller context is set before a request",
+      b._current_caller() == "agent")
+b._set_caller("")
+check("V1 caller context clears after a request",
+      b._current_caller() == "")
+check("V1 the outcome path clears the caller context",
+      '_set_caller("")' in open(BRIDGE).read().split("def done(")[1][:800])
+
+_ok_all = [r[1] if isinstance(r, tuple) else bool(r) for r in results]
+failed = [r for r, ok in zip(results, _ok_all) if not ok]
 if __name__ == "__main__":
     print(f"{len(results) - len(failed)}/{len(results)} passed")
     sys.exit(1 if failed else 0)

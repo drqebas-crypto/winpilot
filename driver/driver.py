@@ -64,6 +64,7 @@ import hmac
 import json
 import os
 import re
+import queue
 import subprocess
 import sys
 import time
@@ -95,18 +96,38 @@ LOG = os.path.join(HOME, "winpilot.log")
 ACTIVITY = os.path.join(HOME, "winpilot-activity.jsonl")
 MODE_FILE = os.path.join(HOME, "winpilot-mode.txt")
 TOKEN_FILE = os.path.join(HOME, "winpilot-token.txt")
-VERSION = "2.11.0"
+VERSION = "2.12.7"
 STARTED = time.time()
 CONTROL_VERBS = {
     "/click", "/clickxy", "/move", "/scroll", "/drag", "/type", "/key",
     "/launch", "/focus", "/close", "/clipboard", "/mode",
 }
-TOKEN_VERBS = CONTROL_VERBS | {"/tabtext", "/shot", "/controls", "/windows"}
+TOKEN_VERBS = CONTROL_VERBS | {"/tabtext", "/shot", "/controls",
+                               "/windows", "/plan"}
 _MUTATION_LOCK = threading.Lock()  # serialises dispatch (threaded server)
 _SHOT_LOCK = threading.Lock()
 _ACTIVITY_LOCK = threading.Lock()
 _THREAD_SEM = threading.BoundedSemaphore(16)
 MAX_BODY = 65536
+
+# --- V1: latched emergency stop -------------------------------------------
+# Disk-persisted so a driver restart or watchdog cycle cannot clear it.
+# Cleared only by a local command-line action on the laptop; there is no
+# HTTP verb, on the driver or the bridge, that clears a latch.
+STOP_LATCH = os.path.join(HOME, "winpilot-stop.latch")
+STOP_TRIGGER = os.environ.get("WINPILOT_STOP_TRIGGER", "esc3")
+STOP_TAPS = 3            # three Esc taps; double-Esc collides with
+STOP_GAP_S = 0.4         # ordinary Windows use (closing nested dialogs)
+STOP_OWN_GRACE_S = 0.3   # ignore Esc the agent itself just emitted
+CALLER_MAX = 64          # audit-log caller identity, sanitised
+
+# --- V1: per-request time budget ------------------------------------------
+# A hung UIA/COM call inside a Python thread cannot be interrupted, so UIA
+# execution runs in a worker process that is recycled on timeout before the
+# device lock is released.
+TIME_BUDGET_MS = int(os.environ.get("WINPILOT_TIME_BUDGET_MS", "8000"))
+WORKER_LOG = os.path.join(HOME, "winpilot-worker.log")
+WORKER_ERR = os.path.join(HOME, "winpilot-worker.err")
 _CTX = threading.local()
 _AGENT_KEY_MONO = [0.0]
 _KEY_BASELINE = [False]
@@ -187,6 +208,234 @@ def _controls_md(resp, interactive_only=False, coords=False):
     return "\n".join(lines)
 
 
+def _proc_identity(hwnd):
+    """PID and image name owning a window, or what can be read of it.
+
+    Empty when UIA/Win32 cannot answer: unknown identity is not drift,
+    and callers treat an unreadable identity as no evidence either way.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return {}
+        out = {"pid": int(pid.value)}
+        h = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not h:
+            return out
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if kernel32.QueryFullProcessImageNameW(
+                    h, 0, buf, ctypes.byref(size)):
+                out["image"] = os.path.basename(buf.value)[:64]
+        finally:
+            kernel32.CloseHandle(h)
+        return out
+    except Exception:
+        return {}
+
+
+def _snapshot_identity(snap):
+    """Target identity a snapshot was taken against: hwnd, pid, image."""
+    if not isinstance(snap, dict):
+        return {}
+    hwnd = snap.get("hwnd")
+    ident = {"hwnd": hwnd}
+    cached = snap.get("identity")
+    if isinstance(cached, dict):
+        for key in ("pid", "image"):
+            if key in cached:
+                ident[key] = cached[key]
+        return ident
+    ident.update(_proc_identity(hwnd))
+    return ident
+
+
+def _identity_drift(snap):
+    """Reason string when the target's identity drifted since the
+    snapshot, else None. A field that cannot be read on either side is
+    unknown, and unknown is never reported as drift."""
+    was = _snapshot_identity(snap)
+    live = {"hwnd": snap.get("hwnd")}
+    live.update(_proc_identity(snap.get("hwnd")))
+    for key in ("hwnd", "pid", "image"):
+        a, b = was.get(key), live.get(key)
+        if a is None or b is None:
+            continue
+        if a != b:
+            return "target_changed"
+    return None
+
+
+def _target_changed(seq, tree_hash, detail=None):
+    out = {"ok": False, "error": "not_sent", "reason": "target_changed",
+           "not_dispatched": True,
+           "decided_from": {"seq": seq, "tree_hash": tree_hash},
+           "legacy_error": "the window or process behind this target "
+                           "changed since the snapshot",
+           "_status": 409}
+    if detail:
+        out["identity"] = detail
+    return out
+
+
+def _uia_pattern(el, pattern_id, iface_name):
+    """COM UIA pattern off the raw element, or None.
+
+    pywinauto wrappers do not reliably expose get_value_pattern /
+    get_text_pattern, so go through element_info.element and
+    GetCurrentPattern directly. Any failure is None, never a guess.
+    """
+    try:
+        raw = el.element_info.element
+        pat = raw.GetCurrentPattern(pattern_id)
+        if pat is None:
+            return None
+        from comtypes.gen import UIAutomationClient as _uia
+        return pat.QueryInterface(getattr(_uia, iface_name))
+    except Exception:
+        return None
+
+
+def _text_pattern_text(tp):
+    """Document text from a TextPattern object, or None."""
+    if tp is None:
+        return None
+    for attr in ("DocumentRange", "document_range"):
+        try:
+            rng = getattr(tp, attr, None)
+            if callable(rng):
+                rng = rng()
+            if rng is None:
+                continue
+            for meth in ("GetText", "get_text"):
+                fn = getattr(rng, meth, None)
+                if callable(fn):
+                    v = fn(-1)
+                    if isinstance(v, str):
+                        return v
+        except Exception:
+            continue
+    return None
+
+
+def _control_text(el):
+    """Current text of a control, or None when it cannot be read.
+
+    Collect every readable candidate (ValuePattern, wrapper value,
+    TextPattern) and return the longest: r9 returned the first
+    string, so an empty/stale ValuePattern masked the real
+    TextPattern text on the laptop canary and read back mismatch
+    while the snapshot showed the typed text present.
+    """
+    cands = []
+    try:
+        vp = el.get_value_pattern()
+        if vp is not None and isinstance(vp.Value, str):
+            cands.append(vp.Value)
+    except Exception:
+        pass
+    vp = _uia_pattern(el, 10002, "IUIAutomationValuePattern")
+    if vp is not None:
+        try:
+            if isinstance(vp.CurrentValue, str):
+                cands.append(vp.CurrentValue)
+        except Exception:
+            pass
+    try:
+        if isinstance(el.value, str):
+            cands.append(el.value)
+    except Exception:
+        pass
+    for getter in ("get_text_pattern", "iface_text"):
+        try:
+            tp = getattr(el, getter, None)
+            if callable(tp):
+                tp = tp()
+            v = _text_pattern_text(tp)
+            if isinstance(v, str):
+                cands.append(v)
+        except Exception:
+            continue
+    v = _text_pattern_text(
+        _uia_pattern(el, 10014, "IUIAutomationTextPattern"))
+    if isinstance(v, str):
+        cands.append(v)
+    if not cands:
+        return None
+    return max(cands, key=len)
+
+
+def _focused_element():
+    """Currently focused UIA element as a pywinauto wrapper, or None.
+
+    Read-back fallback when the caller named no control: bridge
+    win_type carries only text/window, so without this the typed
+    control never resolves and every receipt is unsupported.
+    """
+    try:
+        from comtypes.client import CreateObject
+        from comtypes.gen import UIAutomationClient as _uia
+        auto = CreateObject(_uia.CUIAutomation,
+                            interface=_uia.IUIAutomation)
+        raw = auto.GetFocusedElement()
+        if raw is None:
+            return None
+        from pywinauto.controls.uiawrapper import UIAWrapper
+        from pywinauto.uia_element_info import UIAElementInfo
+        return UIAWrapper(UIAElementInfo(raw))
+    except Exception:
+        return None
+
+
+def _readback_after_type(el, typed, read_fn=None):
+    """Four-state read-back for /type: lengths only, never the text.
+
+    matched / mismatch / skipped_sensitive / unsupported. Fails
+    closed: a password field or an unreadable field reports its
+    own state and never falls back to returning the field's
+    contents. unsupported means no control resolved or its text
+    could not be read; it says nothing about whether typing
+    landed, which the dispatched receipt already carries.
+    """
+    expected = len(typed or "")
+    out = {"expected_len": expected, "observed_len": None}
+    if el is None:
+        out["readback_status"] = "unsupported"
+        return out
+    try:
+        if _is_password(el):
+            out["readback_status"] = "skipped_sensitive"
+            return out
+    except Exception:
+        out["readback_status"] = "unsupported"
+        return out
+    try:
+        text = (read_fn or _control_text)(el)
+    except Exception:
+        text = None
+    if not isinstance(text, str):
+        out["readback_status"] = "unsupported"
+        return out
+    out["observed_len"] = len(text)
+    # Normalise line endings: TextPattern GetText returns CRLF and
+    # often a trailing newline the typed text never had (r9
+    # mismatch on the canary). Match anywhere, not only at the
+    # end: typing can land mid-field with text after the caret.
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    want = (typed or "").replace("\r\n", "\n").replace("\r", "\n")
+    if want and want in norm:
+        out["readback_status"] = "matched"
+    else:
+        out["readback_status"] = "mismatch"
+    return out
+
+
 def _stale_ref(reason, seq, tree_hash, fresh, idx, legacy,
                fresh_error=None):
     target = None
@@ -243,7 +492,7 @@ def _safe_detail(detail):
     return str(type(detail).__name__)
 
 
-def activity(verb, detail, ok, ms):
+def activity(verb, detail, ok, ms, caller=""):
     try:
         with _ACTIVITY_LOCK:
             if _is_reparse(ACTIVITY):
@@ -255,10 +504,489 @@ def activity(verb, detail, ok, ms):
             rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                    "verb": str(verb)[:64], "detail": _safe_detail(detail),
                    "ok": bool(ok), "ms": int(ms) if _is_int(ms) else 0}
+            cid = _caller_id(caller)
+            if cid:
+                rec["caller"] = cid
             with _open_append_nofollow(ACTIVITY) as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:
         pass
+
+
+UIA_WORKER_ENABLED = os.environ.get("WINPILOT_UIA_WORKER", "0") == "1"
+UIA_VERBS = {"/click", "/clickxy", "/move", "/scroll", "/drag", "/type",
+             "/key", "/launch", "/focus", "/close", "/clipboard",
+             "/controls", "/tabtext", "/shot", "/plan"}
+_IN_WORKER = [False]  # True only inside the --uia-exec worker process
+
+
+def _worker_log(line):
+    """One line about the worker, to a file. Never to DEVNULL: the first
+    laptop run died with no stderr and nothing to read."""
+    try:
+        with _ACTIVITY_LOCK:
+            with open(WORKER_LOG, "a", encoding="utf-8") as f:
+                f.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                                      _safe_error(str(line))[:500]))
+    except Exception:
+        pass
+
+
+def _worker_stderr_tail(offset, max_bytes=4096, max_lines=8):
+    """Bounded, sanitised tail of worker stderr written since `offset`.
+
+    The laptop snapshot failure came back as bare worker_gone with the
+    stderr sitting in a file nobody was pointed at. The receipt now
+    carries the tail itself; paths are redacted line by line.
+    """
+    try:
+        with open(WORKER_ERR, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            start = max(int(offset or 0), size - max_bytes)
+            if size <= start:
+                return "", 0
+            f.seek(start)
+            raw = f.read(max_bytes)
+    except Exception:
+        return "", 0
+    text = raw.decode("utf-8", "replace")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    tail = "\n".join(_safe_error(ln) for ln in lines[-max_lines:])
+    return tail[:1500], size - int(offset or 0)
+
+
+def _com_hr_ok(hr):
+    """True when a CoInitialize HRESULT means COM is usable on this thread.
+
+    0 = S_OK, 1 = S_FALSE (already initialised), 0x80010106 =
+    RPC_E_CHANGED_MODE (already initialised in another apartment, which
+    is fine for UIA work). ctypes hands back a signed int, so without the
+    mask the comparison can never match and the laptop log said
+    "com init FAILED hr=-2147417850" on every single spawn.
+    """
+    try:
+        return (int(hr) & 0xFFFFFFFF) in (0, 1, 0x80010106)
+    except Exception:
+        return False
+
+
+class _UiaWorker:
+    """The process that runs UIA work, so a hung call can be reclaimed.
+
+    A Python thread blocked in a COM/UIA call cannot be interrupted. The
+    only way to reclaim it is to kill the process that owns it, so UIA
+    verbs run in this worker and a call that overruns the per-request
+    budget kills the worker and starts a fresh one before the caller
+    releases the device lock. Snapshots live in the worker and are lost
+    with it, which is the safe outcome: callers get stale_ref and take a
+    fresh snapshot instead of acting on a wedged tree.
+    """
+
+    def __init__(self, budget_s=None, cmd=None):
+        self.budget_s = float(budget_s if budget_s is not None
+                              else TIME_BUDGET_MS / 1000.0)
+        self.cmd = cmd or [sys.executable, os.path.abspath(__file__),
+                           "--uia-exec"]
+        self.proc = None
+        self.err_offset = 0
+        self.restarts = 0
+        self.last_op = None
+        self.lock = threading.Lock()
+
+    def _spawn(self):
+        """Start the worker. Its stderr goes to a file, never to DEVNULL:
+        a native crash with no stderr is undiagnosable, which is exactly
+        how the first laptop run failed."""
+        try:
+            self.err_offset = os.path.getsize(WORKER_ERR)
+        except Exception:
+            self.err_offset = 0
+        err = open(WORKER_ERR, "ab", buffering=0)
+        try:
+            self.proc = subprocess.Popen(
+                self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=err, text=True, bufsize=1,
+                encoding="utf-8", errors="replace")
+        finally:
+            err.close()
+        self.restarts += 1
+        self.last_op = None
+        _worker_log("start pid=%s restart=%d budget_ms=%d"
+                    % (getattr(self.proc, "pid", "?"), self.restarts,
+                       int(self.budget_s * 1000)))
+        return self.proc
+
+    def _kill(self):
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+    def _gone(self, op, rc, reason="worker_gone"):
+        tail, nbytes = _worker_stderr_tail(self.err_offset)
+        _worker_log("died op=%s exit=%s reason=%s stderr_bytes=%d"
+                    % (op, rc, reason, nbytes))
+        out = {"ok": False, "error": "unknown", "reason": reason,
+               "worker_exit": rc, "last_verb": op,
+               "worker_stderr_bytes": nbytes}
+        if tail:
+            out["worker_stderr_tail"] = tail
+        return out
+
+    def _reap(self):
+        try:
+            return self.proc.wait(timeout=2)
+        except Exception:
+            try:
+                return self.proc.poll()
+            except Exception:
+                return None
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def call(self, op, body):
+        """One UIA op. Returns (result, status) with status ok,
+        timeout or error. timeout means the worker was killed and a
+        fresh one started before returning."""
+        with self.lock:
+            if not self.alive():
+                try:
+                    self._spawn()
+                except Exception as e:
+                    _worker_log("spawn failed op=%s err=%s"
+                                % (op, _safe_error(str(e))))
+                    return ({"ok": False, "error": "unknown",
+                             "reason": "worker_unavailable"}, "error")
+            self.last_op = op
+            try:
+                self.proc.stdin.write(
+                    json.dumps({"op": op, "body": body},
+                               ensure_ascii=False) + "\n")
+                self.proc.stdin.flush()
+            except Exception:
+                rc = self._reap()
+                out = self._gone(op, rc)
+                self._kill()
+                return (out, "error")
+            q = queue.Queue()
+
+            def _read():
+                try:
+                    q.put(self.proc.stdout.readline())
+                except Exception:
+                    q.put("")
+
+            threading.Thread(target=_read, daemon=True).start()
+            try:
+                line = q.get(timeout=self.budget_s)
+            except queue.Empty:
+                self._kill()
+                tail, nbytes = _worker_stderr_tail(self.err_offset)
+                _worker_log("budget exceeded op=%s budget_ms=%d "
+                            "stderr_bytes=%d"
+                            % (op, int(self.budget_s * 1000), nbytes))
+                try:
+                    self._spawn()
+                except Exception as e:
+                    _worker_log("respawn failed op=%s err=%s"
+                                % (op, _safe_error(str(e))))
+                out = {"ok": False, "error": "unknown",
+                       "reason": "budget_exceeded",
+                       "budget_ms": int(self.budget_s * 1000),
+                       "not_dispatched": False,
+                       "worker_stderr_bytes": nbytes}
+                if tail:
+                    out["worker_stderr_tail"] = tail
+                return (out, "timeout")
+            if not line:
+                # Reap first: poll() on an exited-but-unreaped child can
+                # still answer None, which is how the laptop run got a
+                # null exit code with no other evidence.
+                rc = self._reap()
+                out = self._gone(op, rc)
+                self._kill()
+                return (out, "error")
+            try:
+                return (json.loads(line), "ok")
+            except Exception:
+                rc = self._reap()
+                out = self._gone(op, rc, reason="worker_protocol")
+                self._kill()
+                return (out, "error")
+
+
+_UIA = [_UiaWorker()]
+
+
+def _uia_exec_loop(stdin=None, stdout=None):
+    """Worker body: one JSON request per line, one JSON response back.
+
+    COM is initialised explicitly here: the worker is a fresh process and
+    a UIA walk on a thread without an apartment is the kind of thing that
+    dies natively with no traceback.
+    """
+    _IN_WORKER[0] = True
+    stdin = stdin or sys.stdin
+    stdout = stdout or sys.stdout
+    # The response channel is UTF-8 in both directions. A Windows console
+    # or pipe defaults to cp1252, and one character outside it (the
+    # laptop run died on a U+200E left-to-right mark inside a Taskbar
+    # control name) used to close stdout and look exactly like a native
+    # crash. backslashreplace keeps the payload valid JSON: the escape
+    # sits inside a string literal, so the parent still parses it.
+    for _stream, _errs in ((stdin, "replace"), (stdout, "backslashreplace")):
+        _rc = getattr(_stream, "reconfigure", None)
+        if _rc is None:
+            continue
+        try:
+            _rc(encoding="utf-8", errors=_errs)
+        except Exception as e:
+            _worker_log("stream reconfigure failed: %s" % _safe_error(str(e)))
+    try:
+        import faulthandler
+        _errf = open(WORKER_ERR, "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=_errf, all_threads=True)
+        _worker_log("worker faulthandler enabled pid=%d" % os.getpid())
+    except Exception as e:
+        _worker_log("worker faulthandler failed: %s" % _safe_error(str(e)))
+    try:
+        import ctypes
+        hr = ctypes.windll.ole32.CoInitialize(None)
+        hr32 = int(hr) & 0xFFFFFFFF
+        if _com_hr_ok(hr):
+            _worker_log("worker com initialised hr=0x%08x pid=%d"
+                        % (hr32, os.getpid()))
+        else:
+            _worker_log("worker com init FAILED hr=0x%08x pid=%d"
+                        % (hr32, os.getpid()))
+    except Exception as e:
+        _worker_log("worker com init failed: %s" % _safe_error(str(e)))
+    for line in stdin:
+        op = None
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            out = {"ok": False, "error": "bad request"}
+        else:
+            op = req.get("op")
+            body = req.get("body") or {}
+            handler = POST_VERBS.get(op)
+            _worker_log("op start op=%s" % (op,))
+            if handler is None:
+                out = {"ok": False, "error": "unknown verb"}
+            else:
+                try:
+                    with thread_dpi_context():
+                        out = handler(body)
+                except Exception as e:
+                    out = {"ok": False, "error": _safe_error(e)}
+        # Encoding is logged and never silently fatal: a swallowed
+        # encode error closes stdout, which the parent reads as a worker
+        # death with no stderr and no exit code, which is exactly the
+        # shape the laptop run showed.
+        count = None
+        if isinstance(out, dict):
+            ctrls = out.get("controls")
+            if isinstance(ctrls, list):
+                count = len(ctrls)
+        try:
+            payload = json.dumps(out, ensure_ascii=False, default=str)
+        except Exception as e:
+            _worker_log("encode failed op=%s controls=%s err=%s: %s"
+                        % (op, count, type(e).__name__,
+                           _safe_error(str(e))))
+            payload = json.dumps({"ok": False, "error": "worker_encode",
+                                  "reason": type(e).__name__,
+                                  "controls": count})
+        try:
+            # Bytes, not characters: the label said bytes= while counting
+            # characters, which understates any non-ASCII payload.
+            nbytes = len(payload.encode("utf-8", "backslashreplace"))
+        except Exception:
+            nbytes = len(payload)
+        try:
+            _worker_log("op=%s controls=%s bytes=%d"
+                        % (op, count, nbytes))
+            stdout.write(payload + "\n")
+            stdout.flush()
+        except UnicodeEncodeError as e:
+            # Last line of defence when a stream cannot carry a character
+            # and cannot be reconfigured: send an ASCII payload instead of
+            # dying. The parent parses it the same way.
+            try:
+                payload = json.dumps(out, ensure_ascii=True, default=str)
+            except Exception:
+                payload = json.dumps({"ok": False, "error": "worker_encode",
+                                      "reason": type(e).__name__,
+                                      "controls": count})
+            _worker_log("write retried ascii op=%s controls=%s bytes=%d err=%s"
+                        % (op, count, len(payload), type(e).__name__))
+            try:
+                stdout.write(payload + "\n")
+                stdout.flush()
+            except Exception as e2:
+                _worker_log("write failed op=%s err=%s"
+                            % (op, _safe_error(str(e2))))
+                return
+        except Exception as e:
+            _worker_log("write failed op=%s err=%s" % (op, _safe_error(str(e))))
+            return
+
+
+def _latch_gate(verb):
+    """Refusal payload when a control verb meets a latched stop, else None.
+
+    Called twice per control request: once before the mutation lock so a
+    latched driver answers at once, and again inside the lock immediately
+    before dispatch, so a request that queued while the latch was set
+    cannot outrun the stop.
+    """
+    if verb not in CONTROL_VERBS:
+        return None
+    latched = stop_latched()
+    if not latched:
+        return None
+    return {"ok": False, "error": "not_sent", "reason": "emergency_stop",
+            "latched_at": latched.get("at"),
+            "legacy_error": "emergency stop is latched; clear it on the "
+                            "laptop"}
+
+
+def _caller_id(value):
+    """Caller identity for the audit log: printable, bounded, no secrets.
+
+    Comes from the X-Driver-Caller header (or a "caller" body field);
+    it labels who asked, it never authorises anything.
+    """
+    if not isinstance(value, str):
+        return ""
+    keep = "".join(ch for ch in value if ch.isprintable())
+    return keep.strip()[:CALLER_MAX]
+
+
+def stop_latched():
+    """Latched emergency stop record, or None. Fail-closed: an
+    unreadable latch file counts as latched."""
+    try:
+        if not os.path.exists(STOP_LATCH):
+            return None
+    except Exception:
+        return {"latched": True, "unreadable": True}
+    try:
+        with open(STOP_LATCH, "r", encoding="utf-8", errors="replace") as f:
+            rec = json.load(f)
+        if isinstance(rec, dict):
+            rec.setdefault("latched", True)
+            return rec
+        return {"latched": True}
+    except Exception:
+        return {"latched": True, "unreadable": True}
+
+
+def _latch_stop(reason="local_trigger", trigger=None):
+    """Set the latch. Local only: called by the keyboard watchdog or
+    the command line, never by an HTTP handler."""
+    rec = {"latched": True,
+           "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+           "reason": str(reason)[:64],
+           "trigger": str(trigger or STOP_TRIGGER)[:32],
+           "boot_id": _BOOT_ID}
+    try:
+        fd = os.open(STOP_LATCH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                     0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+    except Exception:
+        log("could not write stop latch")
+        return None
+    activity("/stop", {"trigger": rec["trigger"],
+                       "reason": rec["reason"]}, True, 0)
+    log("emergency stop latched: trigger=%s reason=%s"
+        % (rec["trigger"], rec["reason"]))
+    return rec
+
+
+def _clear_stop_latch():
+    """Local-only reset. Reached from the command line, never from a
+    request: no HTTP verb clears a latch, on driver or bridge."""
+    try:
+        os.unlink(STOP_LATCH)
+        return True
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return False
+
+
+def _esc_pressed_since():
+    """True if Esc went down since the last read (Win32 only)."""
+    try:
+        import ctypes
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8001)
+    except Exception:
+        return False
+
+
+_STOP_DONE = threading.Event()
+
+
+def _stop_watchdog(poll=0.05, key_state=None, now=None, sleep=None,
+                   latch=None, stop_event=None):
+    """Watch for the local stop chord: STOP_TAPS Esc taps, each gap
+    under STOP_GAP_S.
+
+    Counts press transitions, not key level: holding Esc down is one
+    press, not a tap per poll. The window is the gap between one tap and
+    the next, so three deliberate taps a few hundred milliseconds apart
+    latch, which is the pattern a person actually produces. Triple-Esc
+    rather than double, because double-Esc fires during ordinary Windows
+    use. Esc the driver itself just sent is ignored (own-key grace), so a
+    driver key verb cannot latch a stop.
+    """
+    now = now or time.monotonic
+    sleep = sleep or time.sleep
+    key_state = key_state or _esc_pressed_since
+    latch = latch or _latch_stop
+    stop_event = stop_event or _STOP_DONE
+    down = False
+    taps = 0
+    last_tap = None
+    while not stop_event.is_set():
+        try:
+            pressed = bool(key_state())
+            mono = now()
+            if pressed and not down:
+                down = True
+                own = _AGENT_KEY_MONO[0]
+                if own and (mono - own) < STOP_OWN_GRACE_S:
+                    taps = 0
+                    last_tap = None
+                else:
+                    if last_tap is not None and (mono - last_tap) > STOP_GAP_S:
+                        taps = 0
+                    taps += 1
+                    last_tap = mono
+                    if taps >= STOP_TAPS:
+                        taps = 0
+                        last_tap = None
+                        latch("local_chord", "esc%d" % STOP_TAPS)
+            elif not pressed:
+                down = False
+        except Exception:
+            pass
+        sleep(poll)
 
 
 class PreInputError(ValueError):
@@ -1127,6 +1855,13 @@ def _walk_controls(spec, hwnd, limit, interactive, deadline_s=5.0,
     out, nodes, walked = [], [], 0
     deadline = time.monotonic() + deadline_s
     truncated = False
+    if _IN_WORKER[0]:
+        # Breadcrumb before the walk: if a native COM call kills the
+        # worker mid-tree (the laptop snapshot failure past ~20
+        # controls), the last progress line plus the stderr tail in
+        # the parent receipt say where it died.
+        _worker_log("walk start hwnd=%s limit=%s interactive=%s"
+                    % (hwnd, limit, bool(interactive)))
     for ctrl in spec.descendants():
         if len(out) >= limit:
             truncated = True
@@ -1154,6 +1889,12 @@ def _walk_controls(spec, hwnd, limit, interactive, deadline_s=5.0,
             continue
         out.append(node)
         nodes.append(dict(node, el=ctrl))
+        if _IN_WORKER[0] and len(out) % 10 == 0:
+            _worker_log("walk progress walked=%d collected=%d limit=%s"
+                        % (walked, len(out), limit))
+    if _IN_WORKER[0]:
+        _worker_log("walk done walked=%d collected=%d truncated=%s"
+                    % (walked, len(out), truncated))
     return out, nodes, walked, truncated
 
 
@@ -1200,7 +1941,8 @@ def _take_snapshot(spec, hwnd, title, limit, interactive,
             "ts": time.time(), "ts_mono": time.monotonic(),
             "hash": snap_hash, "nodes": nodes, "spec": spec,
             "limit": limit, "truncated": truncated, "seq": seq,
-            "interactive": interactive}
+            "interactive": interactive,
+            "identity": _proc_identity(hwnd)}
     _SNAPSHOT.update(snap)
     _SNAPSHOTS[snap_id] = snap
     # prune expired / cap store (per-hwnd snapshots coexist)
@@ -1337,6 +2079,10 @@ def click(body):
                               snap.get("hash"), None, idx,
                               "window is gone (dead hwnd)",
                               "window is gone (dead hwnd)")
+        drift = _identity_drift(snap)
+        if drift:
+            return _target_changed(caller_seq, snap.get("hash"),
+                                   _snapshot_identity(snap))
         if caller_seq is not None and (
                 body.get("boot_id") not in (None, _BOOT_ID)
                 or caller_seq < snap.get("seq", caller_seq)):
@@ -1795,17 +2541,119 @@ def _validate_type_text(text):
                 "control character U+%04X refused" % o)
 
 
-def _send_unicode_text(text):
+def _send_unicode_text(text, sleep=None):
     _validate_type_text(text)
+    sleep = sleep or time.sleep
     # Chunk by codepoints (surrogate-safe), recheck between chunks.
+    # Pace the input: r10 sent 512-event SendInput batches with no
+    # delay and the laptop canary truncated (read-back honest
+    # mismatch, observed shorter than expected) — the app's input
+    # queue drops/coalesces unicode key events delivered in one
+    # burst. Small batches (<=16 events, never splitting a
+    # character's down/up or surrogate pair) with a short pause
+    # between them keep every character deliverable.
     chunks = [text[i:i+500] for i in range(0, len(text), 500)] or []
     for ci, chunk in enumerate(chunks):
         if ci:
             _assert_still_authorized(after_input=True)
-        events = _unicode_key_events(chunk)
-        for i in range(0, len(events), 512):
-            _send_key_events(events[i:i + 512])
+        batch = []
+        units = []
+        i = 0
+        while i < len(chunk):
+            if chunk[i] == "\r" and chunk[i + 1:i + 2] == "\n":
+                units.append("\r\n")
+                i += 2
+            else:
+                units.append(chunk[i])
+                i += 1
+        for ch in units:
+            ev = _unicode_key_events(ch)
+            if batch and len(batch) + len(ev) > 16:
+                _send_key_events(batch)
+                sleep(0.002)
+                batch = []
+            batch.extend(ev)
+        if batch:
+            _send_key_events(batch)
         _mark_agent_input(key=True)
+
+
+def _missing_typed_suffix(el, typed):
+    """Suffix of typed missing from the field, or None.
+
+    Closed-loop repair for truncated typing: when the field text
+    ends with a proper prefix of what was typed (caret at end,
+    tail lost), the missing suffix is exactly typed[len(prefix):].
+    Anything else — no prefix at the end, unreadable field,
+    password field — returns None and the honest mismatch stands;
+    never guess, never resend text that may already be present.
+    """
+    if el is None or not typed:
+        return None
+    try:
+        if _is_password(el):
+            return None
+        text = _control_text(el)
+    except Exception:
+        return None
+    if not isinstance(text, str):
+        return None
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    want = typed.replace("\r\n", "\n").replace("\r", "\n")
+    if want in norm:
+        return None
+    for k in range(len(want) - 1, 0, -1):
+        if norm.endswith(want[:k]):
+            return want[k:]
+    if not norm:
+        return want
+    return None
+
+
+def _typed_control(body):
+    """Element and snapshot that /type will read back, or (None, None).
+
+    Read-back needs the control the text lands in. Callers either name it
+    (window + control) or pass the snapshot and index they acted on.
+    When the caller named neither (bridge win_type sends only
+    text/window), the focused element is the control the text lands
+    in, so it is the fallback. A named snapshot/control that fails
+    to resolve does not fall back: guessing a different control
+    there would misreport the receipt.
+    """
+    sid = body.get("snapshot")
+    idx = body.get("index")
+    if isinstance(sid, str) and _is_int(idx):
+        snap = _SNAPSHOTS.get(sid) or (
+            _SNAPSHOT if sid == _SNAPSHOT.get("id") else None)
+        if snap:
+            nodes = snap.get("nodes") or []
+            if 0 <= idx < len(nodes):
+                return nodes[idx].get("el"), snap
+        return None, None
+    win = body.get("window")
+    ctl = body.get("control")
+    if isinstance(win, str) and isinstance(ctl, str):
+        try:
+            spec = find_window_spec(win.strip())
+            if spec is None:
+                return None, None
+            hwnd = _window_hwnd(spec)
+            out, nodes, walked, truncated = _walk_controls(
+                spec, hwnd, 500, False, max_walked=2000)
+            if out is None:
+                return None, None
+            needle = ctl.strip().casefold()
+            matches = [n for n in nodes if n["title"].casefold() == needle]
+            if not matches:
+                matches = [n for n in nodes
+                           if needle in n["title"].casefold()]
+            if len(matches) == 1:
+                return matches[0].get("el"), None
+        except Exception:
+            return None, None
+        return None, None
+    return _focused_element(), None
 
 
 def type_text(body):
@@ -1827,6 +2675,12 @@ def type_text(body):
         ensure_foreground(hint)
     except PreInputError as e:
         return _refuse(str(e))
+    rb_el, rb_snap = _typed_control(body)
+    if rb_snap is not None:
+        drift = _identity_drift(rb_snap)
+        if drift:
+            return _target_changed(body.get("seq"), rb_snap.get("hash"),
+                                   _snapshot_identity(rb_snap))
     try:
         _send_unicode_text(text)
     except PostInputError:
@@ -1836,9 +2690,53 @@ def type_text(body):
         _clear_key_evidence()
         raise PostInputError("type failed after input started: %s" % e) from e
     _clear_key_evidence()
-    return {"ok": True, "chars": len(text),
-            "focus_restored": _restore_focus_state(prior),
-            "_dispatched": True}
+    if rb_el is None and not (isinstance(body.get("snapshot"), str)
+                              or isinstance(body.get("control"), str)):
+        # Focus can settle on the edit control during typing; one
+        # post-send retry of the focused fallback before reporting
+        # unsupported. Named-but-unresolved targets stay unresolved.
+        rb_el = _focused_element()
+    out = {"ok": True, "chars": len(text),
+           "focus_restored": _restore_focus_state(prior),
+           "_dispatched": True}
+    rb = _readback_after_type(rb_el, text)
+    # Settle: the app may not have processed the last keystrokes
+    # when first read. A few short re-reads before reporting
+    # mismatch/unsupported; matched/skipped return at once.
+    for _ in range(5):
+        if rb["readback_status"] in ("matched", "skipped_sensitive"):
+            break
+        time.sleep(0.1)
+        if rb_el is None and not (
+                isinstance(body.get("snapshot"), str)
+                or isinstance(body.get("control"), str)):
+            rb_el = _focused_element()
+        rb = _readback_after_type(rb_el, text)
+    if rb["readback_status"] == "mismatch":
+        # Truncated typing (r10 canary): one bounded repair. Only
+        # when the field ends with a proper prefix of the typed
+        # text is the missing suffix known exactly; resend just
+        # that suffix, paced, then read back again. No prefix, no
+        # repair — the honest mismatch is reported as-is.
+        suffix = _missing_typed_suffix(rb_el, text)
+        if suffix:
+            _assert_still_authorized(after_input=True)
+            try:
+                _send_unicode_text(suffix)
+            except BaseException as e:
+                raise PostInputError(
+                    "type repair failed after input started: %s" % e) from e
+            _clear_key_evidence()
+            out["readback_repaired_len"] = len(suffix)
+            rb = _readback_after_type(rb_el, text)
+            for _ in range(5):
+                if rb["readback_status"] in ("matched",
+                                             "skipped_sensitive"):
+                    break
+                time.sleep(0.1)
+                rb = _readback_after_type(rb_el, text)
+    out.update(rb)
+    return out
 
 
 def key(body):
@@ -2200,6 +3098,71 @@ def tabtext(body):
             "walk_ms": walk_ms, "text": text}
 
 
+def plan(body):
+    """Resolve what a verb would act on, and change nothing.
+
+    Non-gating debug tool (Neon ruling 1): it takes no device lock, sets
+    no session state, and the bridge never requires a plan receipt before
+    control. It exists so a caller can see the resolution it would get.
+    """
+    verb = body.get("verb")
+    if not isinstance(verb, str) or not verb.startswith("/"):
+        return _refuse("verb must be a request path like /click")
+    out = {"ok": True, "dry_run": True, "verb": verb[:32],
+           "would_dispatch": verb in CONTROL_VERBS,
+           "mode": current_mode(), "boot_id": _BOOT_ID}
+    latched = stop_latched()
+    if latched:
+        out.update({"blocked": True, "reason": "emergency_stop",
+                    "latched_at": latched.get("at")})
+    target = {}
+    hint = body.get("window")
+    if isinstance(hint, str) and hint.strip():
+        target["window_hint"] = hint.strip()[:120]
+        try:
+            spec = find_window_spec(hint.strip())
+        except Exception:
+            spec = None
+        if spec is None:
+            out.update({"ok": True, "target": target,
+                        "resolved": False, "reason": "window_not_found"})
+            return out
+        try:
+            target["hwnd"] = _window_hwnd(spec)
+            target["title"] = _spec_title(spec)
+        except Exception:
+            pass
+    snap = None
+    sid = body.get("snapshot")
+    if isinstance(sid, str):
+        snap = _SNAPSHOTS.get(sid) or (
+            _SNAPSHOT if sid == _SNAPSHOT.get("id") else None)
+        if snap is None:
+            out.update({"ok": True, "target": target,
+                        "resolved": False, "reason": "unknown_snapshot"})
+            return out
+        idx = body.get("index")
+        nodes = snap.get("nodes") or []
+        if _is_int(idx):
+            if not (0 <= idx < len(nodes)):
+                out.update({"ok": True, "target": target,
+                            "resolved": False, "reason": "index_out_of_range"})
+                return out
+            node = nodes[idx]
+            target.update({"index": idx, "control": node.get("title"),
+                           "control_type": node.get("control_type"),
+                           "class": node.get("class")})
+        target["snapshot"] = snap.get("id")
+        target["tree_hash"] = snap.get("hash")
+        target["seq"] = snap.get("seq")
+        ident = _snapshot_identity(snap)
+        if ident:
+            target["identity"] = ident
+    out["target"] = target
+    out["resolved"] = bool(target)
+    return out
+
+
 POST_VERBS = {
     "/click": click,
     "/clickxy": clickxy,
@@ -2216,6 +3179,7 @@ POST_VERBS = {
     "/controls": controls,
     "/tabtext": tabtext,
     "/shot": shot,
+    "/plan": plan,
 }
 
 
@@ -2378,11 +3342,12 @@ class H(BaseHTTPRequestHandler):
         verb = urlparse(self.path).path
         body = {}
         dispatched = False
+        caller = _caller_id(self.headers.get("X-Driver-Caller"))
         try:
             try:
                 body = self._body()
             except PreInputError as e:
-                activity(verb, {"refused": str(e)}, False, 0)
+                activity(verb, {"refused": str(e)}, False, 0, caller=caller)
                 self._json({"ok": False, "error": str(e)}, 400)
                 return
             handler = POST_VERBS.get(verb)
@@ -2392,24 +3357,36 @@ class H(BaseHTTPRequestHandler):
             token = self.headers.get("X-Driver-Token", "")
             if verb in TOKEN_VERBS and not token_accepted(
                     expected_token(), token):
-                activity(verb, {"refused": "bad token"}, False, 0)
+                activity(verb, {"refused": "bad token"}, False, 0, caller=caller)
                 self._json({"ok": False, "error": "bad or missing token"}, 403)
                 return
+            refusal = _latch_gate(verb)
+            if refusal:
+                activity(verb, {"refused": "emergency_stop"},
+                         False, 0, caller=caller)
+                self._json(refusal, 409)
+                return
             if not _MUTATION_LOCK.acquire(timeout=10):
-                activity(verb, {"refused": "busy"}, False, 0)
+                activity(verb, {"refused": "busy"}, False, 0, caller=caller)
                 self._json({"ok": False, "error": "busy"}, 409)
                 return
             try:
                 _CTX.token = token
                 _CTX.active = True
                 if verb in TOKEN_VERBS and not token_still_accepted(token):
-                    activity(verb, {"refused": "bad token"}, False, 0)
+                    activity(verb, {"refused": "bad token"}, False, 0, caller=caller)
                     self._json({"ok": False,
                                 "error": "bad or missing token"}, 403)
                     return
+                refusal = _latch_gate(verb)
+                if refusal:
+                    activity(verb, {"refused": "emergency_stop"},
+                             False, 0, caller=caller)
+                    self._json(refusal, 409)
+                    return
                 if verb in CONTROL_VERBS and verb != "/mode":
                     if current_mode() == "readonly":
-                        activity(verb, {"refused": "readonly"}, False, 0)
+                        activity(verb, {"refused": "readonly"}, False, 0, caller=caller)
                         self._json({"ok": False,
                                     "error": "driver is in readonly mode"}, 403)
                         return
@@ -2418,12 +3395,27 @@ class H(BaseHTTPRequestHandler):
                         if _LAST_AGENT_VERB[0] else 99999
                     cur = cursor_pos()
                     if control_veto(idle, since_agent, cur, _LAST_CURSOR[0]):
-                        activity(verb, {"refused": "user active"}, False, 0)
+                        activity(verb, {"refused": "user active"}, False, 0, caller=caller)
                         self._json({"ok": False, "error": "USER_ACTIVE",
                                     "idle_ms": idle}, 409)
                         return
-                with thread_dpi_context():
-                    result = handler(body)
+                if UIA_WORKER_ENABLED and verb in UIA_VERBS:
+                    if verb in ("/key", "/type"):
+                        # The worker cannot share this process's clock, so
+                        # the parent records its own key input here; the stop
+                        # watchdog's own-key grace depends on it.
+                        _AGENT_KEY_MONO[0] = time.monotonic()
+                    result, wstatus = _UIA[0].call(verb, body)
+                    if wstatus != "ok":
+                        activity(verb, {"refused": result.get("reason")},
+                                 False, int((time.time() - started) * 1000),
+                                 caller=caller)
+                        self._json(result,
+                                   504 if wstatus == "timeout" else 502)
+                        return
+                else:
+                    with thread_dpi_context():
+                        result = handler(body)
                 if not isinstance(result, dict):
                     raise RuntimeError("handler returned non-object")
                 dispatched = bool(result.get("_dispatched",
@@ -2445,24 +3437,24 @@ class H(BaseHTTPRequestHandler):
                 detail["scope"] = body.get("scope")
             if verb == "/controls":
                 detail["count"] = result.get("count", 0)
-            activity(verb, detail, bool(result.get("ok")), ms)
+            activity(verb, detail, bool(result.get("ok")), ms, caller=caller)
             code = 200 if result.get("ok") else int(result.get("_status", 400))
             self._json(result, code)
         except PreInputError as e:
             activity(verb, {"refused": str(e)}, False,
-                     int((time.time() - started) * 1000))
+                     int((time.time() - started) * 1000), caller=caller)
             self._json({"ok": False, "error": _safe_error(e)}, 400)
         except PostInputError as e:
             _LAST_AGENT_VERB[0] = time.time()
             _LAST_CURSOR[0] = cursor_pos()
             _clear_key_evidence()
             activity(verb, {"error": _safe_error(e)}, False,
-                     int((time.time() - started) * 1000))
+                     int((time.time() - started) * 1000), caller=caller)
             self._json({"ok": False, "error": _safe_error(e)}, 500)
         except Exception as e:
             log("POST %s failed: %s" % (verb, _safe_error(e)))
             activity(verb, {"error": "internal"}, False,
-                     int((time.time() - started) * 1000))
+                     int((time.time() - started) * 1000), caller=caller)
             self._json({"ok": False, "error": "internal error"}, 500)
 
     def log_message(self, *a):
@@ -2512,11 +3504,32 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", default=os.environ.get(
         "WINPILOT_PORT", "18777"))
+    parser.add_argument("--uia-exec", action="store_true",
+                        help="internal: run as the UIA worker process")
+    parser.add_argument("--stop-status", action="store_true",
+                        help="print the emergency stop latch, if any")
+    parser.add_argument("--clear-stop", action="store_true",
+                        help="clear the emergency stop latch (local only)")
     args = parser.parse_args()
+    if args.uia_exec:
+        _uia_exec_loop()
+        raise SystemExit(0)
+    if args.stop_status:
+        rec = stop_latched()
+        print(json.dumps(rec or {"latched": False}))
+        raise SystemExit(0 if not rec else 3)
+    if args.clear_stop:
+        ok = _clear_stop_latch()
+        activity("/stop", {"cleared": ok}, ok, 0, caller="local-cli")
+        print(json.dumps({"cleared": ok}))
+        raise SystemExit(0 if ok else 1)
     port = _validate_port(args.port)
     startup_guards()
     log("winpilot driver v%s loopback 127.0.0.1:%d mode=%s "
         "token-gated control, readonly veto, user-yield 7000ms"
         % (VERSION, port, current_mode()))
+    if STOP_TRIGGER == "esc3":
+        threading.Thread(target=_stop_watchdog, daemon=True,
+                         name="stop-watchdog").start()
     server = BoundedThreadingHTTPServer(("127.0.0.1", port), H)
     server.serve_forever()

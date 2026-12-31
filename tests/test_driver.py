@@ -1198,6 +1198,588 @@ finally:
     d.foreground_hwnd=_orig_fg_h; d.foreground_title=_orig_fg_t
     d.virtual_desktop=_orig_vd5
 
+# --- V1: latched emergency stop -------------------------------------------
+import json as _json
+_latch = os.path.join(tmp, "winpilot-stop.latch")
+d.STOP_LATCH = _latch
+if os.path.exists(_latch):
+    os.unlink(_latch)
+check("V1 latch absent means not stopped", d.stop_latched() is None)
+_rec = d._latch_stop("test", "esc3")
+check("V1 latch writes a record", isinstance(_rec, dict) and _rec.get("latched"))
+_st = d.stop_latched()
+check("V1 latch is read back from disk",
+      bool(_st) and _st.get("reason") == "test" and _st.get("trigger") == "esc3")
+check("V1 latch file is private", (os.stat(_latch).st_mode & 0o777) == 0o600)
+d._clear_stop_latch()
+check("V1 local clear removes the latch", d.stop_latched() is None)
+with open(_latch, "w") as f:
+    f.write("{not json")
+check("V1 unreadable latch fails closed", bool(d.stop_latched()))
+os.unlink(_latch)
+
+# No remote clear verb, on driver or bridge.
+_bad = {"/unstop", "/clear-stop", "/clearstop", "/resume", "/reset"}
+check("V1 no remote clear verb on driver",
+      not (_bad & set(d.POST_VERBS.keys())))
+_src = open(os.path.join(HERE, "..", "driver", "driver.py")).read()
+_body = _src[_src.index("def do_POST"):
+             _src.index("    def log_message", _src.index("def do_POST"))]
+check("V1 no handler clears the latch",
+      "_clear_stop_latch" not in _body)
+
+# Watchdog: press transitions, per-gap window, own-key grace.
+import types as _types
+def _wd(seq, own=None):
+    ticks = {"t": 0.0}
+    ev = {"i": 0}
+    def now():
+        return ticks["t"]
+    def sleep(x):
+        ticks["t"] += x
+    def key_state():
+        i = ev["i"]
+        ev["i"] += 1
+        return i < len(seq) and bool(seq[i])
+    latched = []
+    stop = _types.SimpleNamespace(is_set=lambda: ev["i"] >= len(seq))
+    old_own = d._AGENT_KEY_MONO[0]
+    d._AGENT_KEY_MONO[0] = 0.0 if own is None else own
+    try:
+        d._stop_watchdog(poll=0.05, key_state=key_state, now=now, sleep=sleep,
+                         latch=lambda r, t: latched.append((r, t)),
+                         stop_event=stop)
+    finally:
+        d._AGENT_KEY_MONO[0] = old_own
+    return latched
+
+# One held Esc = one press: no latch, however long it is held.
+_held = [True] * 40 + [False] * 2
+check("V1 held Esc does not latch", _wd(_held) == [])
+# Three taps 300 ms apart (6 polls at 50 ms) latch: gaps, not one window.
+_gap300 = ([True, False, False, False, False, False, False] * 3) + [False] * 2
+check("V1 three taps 300 ms apart latch", len(_wd(_gap300)) == 1)
+# Two taps then a long pause then one more: no latch.
+_slow = ([True, False, False, False, False, False, False] * 2
+         + [False] * 40 + [True, False, False])
+check("V1 a pause over the gap window restarts the count", _wd(_slow) == [])
+# Own-key grace: taps right after the agent's own key verb do not latch.
+_grace = _wd(_gap300, own=0.10)
+check("V1 own-key grace suppresses the latch", _grace == [])
+
+# --- V1: read-back on type (four states, lengths only) --------------------
+class _El:
+    def __init__(self, text=None, pw=False, boom=False):
+        self._t, self._pw, self._boom = text, pw, boom
+        self.is_password = pw
+    def get_value_pattern(self):
+        if self._boom:
+            raise RuntimeError("uia gone")
+        if self._t is None:
+            return None
+        return _types.SimpleNamespace(Value=self._t)
+
+_rb = d._readback_after_type(_El("hello world"), "world")
+check("V1 readback matched", _rb["readback_status"] == "matched"
+      and _rb["expected_len"] == 5 and _rb["observed_len"] == 11)
+_rb = d._readback_after_type(_El("something else"), "world")
+check("V1 readback mismatch", _rb["readback_status"] == "mismatch")
+_rb = d._readback_after_type(_El("secret", pw=True), "secret")
+check("V1 readback skips password fields",
+      _rb["readback_status"] == "skipped_sensitive"
+      and _rb["observed_len"] is None)
+_rb = d._readback_after_type(_El(boom=True), "x")
+check("V1 readback unsupported when unreadable",
+      _rb["readback_status"] == "unsupported"
+      and _rb["observed_len"] is None)
+_rb = d._readback_after_type(None, "x")
+check("V1 readback unsupported with no control",
+      _rb["readback_status"] == "unsupported"
+      and _rb["observed_len"] is None)
+_rb = d._readback_after_type(_El("hunter2"), "hunter2")
+check("V1 readback never returns the text",
+      "hunter2" not in _json.dumps(_rb))
+
+# TextPattern-only control: no ValuePattern, no value, text only via
+# DocumentRange.GetText (the laptop canary shape).
+class _TpEl:
+    is_password = False
+    def get_value_pattern(self):
+        return None
+    def get_text_pattern(self):
+        rng = _types.SimpleNamespace(
+            GetText=lambda n: "canary-123")
+        return _types.SimpleNamespace(DocumentRange=rng)
+_rb = d._readback_after_type(_TpEl(), "canary-123")
+check("V1 readback TextPattern-only matched",
+      _rb["readback_status"] == "matched"
+      and _rb["observed_len"] == 10)
+_rb = d._readback_after_type(_TpEl(), "other")
+check("V1 readback TextPattern-only mismatch",
+      _rb["readback_status"] == "mismatch")
+
+_rb = d._readback_after_type(_El("canary-123\r\n"), "canary-123")
+check("V1 readback trailing CRLF matched",
+      _rb["readback_status"] == "matched")
+_rb = d._readback_after_type(_El("pre canary-123 post"), "canary-123")
+check("V1 readback mid-field matched",
+      _rb["readback_status"] == "matched")
+class _EmptyVpTpEl(_TpEl):
+    def get_value_pattern(self):
+        return _types.SimpleNamespace(Value="")
+_rb = d._readback_after_type(_EmptyVpTpEl(), "canary-123")
+check("V1 readback empty ValuePattern does not mask TextPattern",
+      _rb["readback_status"] == "matched"
+      and _rb["observed_len"] == 10)
+
+# Truncated typing (r10 canary): paced small batches, and one
+# bounded closed-loop suffix repair.
+_orig_ske11 = d._send_key_events
+_batches11 = []
+try:
+    d._send_key_events = lambda ev: _batches11.append(list(ev))
+    _sleeps11 = []
+    d._send_unicode_text("x" * 40 + "\U0001F600" * 10 + "\r\nend",
+                         sleep=lambda s: _sleeps11.append(s))
+finally:
+    d._send_key_events = _orig_ske11
+check("V1 typing paced small batches",
+      _batches11 and all(len(b) <= 16 for b in _batches11)
+      and len(_sleeps11) == len(_batches11) - 1)
+check("V1 typing pacing preserves all events",
+      sum(len(b) for b in _batches11)
+      == len(d._unicode_key_events("x" * 40 + "\U0001F600" * 10
+                                   + "\r\nend")))
+check("V1 missing suffix from truncated field",
+      d._missing_typed_suffix(_El("canary-1"), "canary-123") == "23")
+check("V1 missing suffix none when matched",
+      d._missing_typed_suffix(_El("canary-123"), "canary-123") is None)
+check("V1 missing suffix none without prefix",
+      d._missing_typed_suffix(_El("other"), "canary-123") is None)
+check("V1 missing suffix full when field empty",
+      d._missing_typed_suffix(_El(""), "canary-123") == "canary-123")
+check("V1 missing suffix never for password",
+      d._missing_typed_suffix(_El("canary-1", pw=True),
+                              "canary-123") is None)
+# Integration: first send truncates, repair resends only the suffix.
+class _LiveEl(_El):
+    pass
+_live = _LiveEl("")
+_orig_sut11, _orig_fg11 = d._send_unicode_text, d.ensure_foreground
+_orig_foc11 = d._focused_element
+_sent11 = []
+def _truncating_send(t):
+    _sent11.append(t)
+    _live._t += t[:7] if len(_sent11) == 1 else t
+try:
+    d._send_unicode_text = _truncating_send
+    d.ensure_foreground = lambda *a, **k: "x"
+    d._focused_element = lambda: _live
+    _r11 = d.type_text({"text": "canary-123"})
+finally:
+    d._send_unicode_text = _orig_sut11
+    d.ensure_foreground = _orig_fg11
+    d._focused_element = _orig_foc11
+check("V1 truncated typing repaired once",
+      _r11["readback_status"] == "matched"
+      and _sent11 == ["canary-123", "123"]
+      and _r11.get("readback_repaired_len") == 3, str(_r11))
+
+# Focused-element fallback: unnamed /type resolves the focused
+# control; a named-but-unresolved target never falls back.
+_orig_focused = d._focused_element
+try:
+    d._focused_element = lambda: _El("focused text")
+    _el, _snap = d._typed_control({"text": "x"})
+    check("V1 typed control focused fallback",
+          _el is not None and _snap is None
+          and d._readback_after_type(_el, "text")["readback_status"]
+          == "matched")
+    _el, _snap = d._typed_control({"snapshot": "nope", "index": 0})
+    check("V1 typed control named snapshot no fallback",
+          _el is None and _snap is None)
+    d._focused_element = lambda: None
+    _el, _snap = d._typed_control({"text": "x"})
+    check("V1 typed control no focus is unsupported path",
+          _el is None
+          and d._readback_after_type(_el, "x")["readback_status"]
+          == "unsupported")
+finally:
+    d._focused_element = _orig_focused
+
+# --- V1: target identity validation ---------------------------------------
+_orig_pid = d._proc_identity
+try:
+    d._proc_identity = lambda hwnd: {"pid": 100, "image": "notepad.exe"}
+    _snap = {"hwnd": 4242, "identity": {"pid": 100, "image": "notepad.exe"}}
+    check("V1 identity stable is not drift", d._identity_drift(_snap) is None)
+    d._proc_identity = lambda hwnd: {"pid": 100, "image": "other.exe"}
+    check("V1 image change is drift",
+          d._identity_drift(_snap) == "target_changed")
+    d._proc_identity = lambda hwnd: {"pid": 999, "image": "notepad.exe"}
+    check("V1 pid change is drift",
+          d._identity_drift(_snap) == "target_changed")
+    d._proc_identity = lambda hwnd: {}
+    check("V1 unreadable identity is not drift",
+          d._identity_drift(_snap) is None)
+    _tc = d._target_changed(7, "abc")
+    check("V1 target_changed is not_sent and not dispatched",
+          _tc["error"] == "not_sent" and _tc["reason"] == "target_changed"
+          and _tc["not_dispatched"] is True)
+finally:
+    d._proc_identity = _orig_pid
+
+# --- V1: plan verb is debug only, never gates ----------------------------
+_pl = d.plan({"verb": "/click"})
+check("V1 plan returns a dry_run receipt",
+      _pl.get("ok") and _pl.get("dry_run") is True
+      and _pl.get("would_dispatch") is True)
+check("V1 plan with no window resolves nothing",
+      _pl.get("resolved") is False)
+_pl2 = d.plan({"verb": "/click", "window": "definitely-not-a-window"})
+check("V1 plan reports window_not_found",
+      _pl2.get("resolved") is False
+      and _pl2.get("reason") == "window_not_found")
+check("V1 plan refuses a non-verb", d.plan({"verb": "click"})["ok"] is False)
+check("V1 plan is token-gated read-only verb",
+      "/plan" in d.TOKEN_VERBS and "/plan" not in d.CONTROL_VERBS)
+
+# --- V1: caller identity in the audit log --------------------------------
+check("V1 caller sanitised", d._caller_id("  rt\n\x00bot  ") == "rtbot")
+check("V1 caller bounded", len(d._caller_id("x" * 500)) == d.CALLER_MAX)
+check("V1 caller empty when absent", d._caller_id(None) == "")
+check("V1 caller comes from the header only",
+      'body.get("caller")' not in _src)
+_act_path = d.ACTIVITY
+d.activity("/click", {"index": 0}, True, 5, caller="rt-bridge")
+_acts = [ _json.loads(l) for l in open(_act_path).read().splitlines() if l ]
+check("V1 caller lands in the activity record",
+      any(a.get("caller") == "rt-bridge" for a in _acts))
+d.activity("/click", {"index": 0}, True, 5)
+_acts = [ _json.loads(l) for l in open(_act_path).read().splitlines() if l ]
+check("V1 no caller key when none given",
+      "caller" not in _acts[-1])
+
+# --- V1: veto and latch are evaluated before any handler runs -----------
+_i_veto = _body.index("control_veto(")
+_i_latch = _body.index("_latch_gate(verb)")
+_i_handler = _body.index("result = handler(body)")
+check("V1 latch checked before dispatch", _i_latch < _i_handler)
+check("V1 veto checked before dispatch", _i_veto < _i_handler)
+check("V1 readonly checked before dispatch",
+      _body.index('current_mode() == "readonly"') < _i_handler)
+
+# --- V1: the latch is gated twice, so a queued request cannot outrun it ---
+if os.path.exists(_latch):
+    os.unlink(_latch)
+check("V1 latch gate passes an unlatched control verb",
+      d._latch_gate("/click") is None)
+d._latch_stop("test-queue", "esc3")
+_g = d._latch_gate("/click")
+check("V1 latch gate refuses a control verb",
+      _g and _g["error"] == "not_sent" and _g["reason"] == "emergency_stop")
+check("V1 latch gate leaves read verbs alone", d._latch_gate("/controls") is None)
+d._clear_stop_latch()
+check("V1 latch gate passes again after the local clear",
+      d._latch_gate("/click") is None)
+# Both call sites exist and the second one is inside the lock, before dispatch.
+_n_gate = _body.count("_latch_gate(verb)")
+check("V1 latch gate is called twice", _n_gate == 2)
+_i_lock = _body.index("_MUTATION_LOCK.acquire")
+_i_gate2 = _body.index("_latch_gate(verb)", _i_lock)
+_i_dispatch = min(_body.index("result = handler(body)"),
+                  _body.index("_UIA[0].call(verb, body)"))
+check("V1 second latch gate is inside the lock before dispatch",
+      _i_lock < _i_gate2 < _i_dispatch)
+check("V1 parent records agent key input before worker dispatch",
+      "_AGENT_KEY_MONO[0] = time.monotonic()" in _body)
+
+# --- V1: time budget with a recyclable UIA worker ------------------------
+import tempfile as _tf
+_wd = _tf.mkdtemp()
+_wscript = os.path.join(_wd, "fake_worker.py")
+open(_wscript, "w").write(
+    "import json,sys,time\n"
+    "for line in sys.stdin:\n"
+    "    req=json.loads(line)\n"
+    "    op=req.get('op')\n"
+    "    if op=='/hang':\n"
+    "        time.sleep(30)\n"
+    "    sys.stdout.write(json.dumps({'ok':True,'op':op,'pid':__import__('os').getpid()})+'\\n')\n"
+    "    sys.stdout.flush()\n")
+_w = d._UiaWorker(budget_s=0.6, cmd=[sys.executable, _wscript])
+_first, _st = _w.call("/click", {"index": 0})
+check("V1 worker answers a normal call",
+      _st == "ok" and _first.get("op") == "/click")
+_pid1 = _first.get("pid")
+_hang, _st2 = _w.call("/hang", {})
+check("V1 over-budget call returns unknown",
+      _st2 == "timeout" and _hang.get("error") == "unknown"
+      and _hang.get("reason") == "budget_exceeded")
+check("V1 timeout kills the worker", _w.proc is not None and _w.alive())
+_after, _st3 = _w.call("/click", {"index": 1})
+check("V1 next call served by a fresh worker",
+      _st3 == "ok" and _after.get("pid") != _pid1 and _w.restarts >= 2)
+_w._kill()
+check("V1 worker can be stopped", not _w.alive())
+
+# In-process fallback still runs when the worker is disabled.
+check("V1 worker is off by default", d.UIA_WORKER_ENABLED is False)
+check("V1 plan stays in the worker verb set", "/plan" in d.UIA_VERBS)
+
+# --- V1.1: worker crash is diagnosable -------------------------------
+_wscript2 = os.path.join(_wd, "crash_worker.py")
+open(_wscript2, "w").write(
+    "import json,sys,os\n"
+    "for line in sys.stdin:\n"
+    "    req=json.loads(line)\n"
+    "    if req.get('op')=='/crash':\n"
+    "        sys.stderr.write('native fault before exit\\n'); sys.stderr.flush()\n"
+    "        os._exit(7)\n"
+    "    sys.stdout.write(json.dumps({'ok':True,'op':req.get('op')})+'\\n')\n"
+    "    sys.stdout.flush()\n")
+_w2 = d._UiaWorker(budget_s=3.0, cmd=[sys.executable, _wscript2])
+_res, _st = _w2.call("/crash", {"index": 0})
+check("V1.1 worker death returns unknown/worker_gone",
+      _st == "error" and _res.get("reason") == "worker_gone")
+check("V1.1 crash receipt carries the exit code and last verb",
+      _res.get("worker_exit") == 7 and _res.get("last_verb") == "/crash")
+_after2, _st2 = _w2.call("/click", {"index": 0})
+check("V1.1 a fresh worker serves the next call after a crash",
+      _st2 == "ok" and _w2.restarts >= 2)
+_w2._kill()
+_err = open(d.WORKER_ERR, "rb").read() if os.path.exists(d.WORKER_ERR) else b""
+check("V1.1 worker stderr goes to a file, not DEVNULL",
+      b"native fault before exit" in _err)
+_log = open(d.WORKER_LOG).read() if os.path.exists(d.WORKER_LOG) else ""
+check("V1.1 worker log records a death with its exit code",
+      "died op=/crash exit=7" in _log)
+check("V1.1 worker log records restarts", "start pid=" in _log)
+
+# --- V1.2/V1.3: an encode failure is loud, not a silent death ----------
+# The old version of this test wrote a fake worker that implemented
+# worker_encode itself, so it proved nothing about the real loop. The real
+# loop is exercised below instead, in the V1.3 block, with a handler whose
+# result cannot be encoded.
+
+# --- V1.3: a character the stream cannot encode must not kill the worker --
+import io, json as _json
+
+
+class _Cp1252Out:
+    """A response stream that behaves like a Windows console: cp1252, and
+    it raises on anything outside it. The laptop run died on a U+200E
+    left-to-right mark inside a Taskbar control name."""
+
+    def __init__(self):
+        self.encoding = "cp1252"
+        self.parts = []
+
+    def write(self, text):
+        text.encode(self.encoding or "ascii")
+        self.parts.append(text)
+
+    def flush(self):
+        pass
+
+
+class _Cp1252OutFixed(_Cp1252Out):
+    """Same stream, but it accepts the UTF-8 reconfiguration."""
+
+    def __init__(self):
+        _Cp1252Out.__init__(self)
+        self.reconfigured = None
+
+    def reconfigure(self, encoding=None, errors=None):
+        self.reconfigured = (encoding, errors)
+        self.encoding = encoding or self.encoding
+
+
+def _run_loop(lines, stdout):
+    d.POST_VERBS["/testecho"] = lambda body: {
+        "ok": True, "op": "/testecho",
+        "controls": [{"name": body.get("name", "")}]}
+    d._uia_exec_loop(stdin=io.StringIO("".join(l + "\n" for l in lines)),
+                     stdout=stdout)
+    return [_json.loads(p) for p in stdout.parts]
+
+
+_ask = _json.dumps({"op": "/testecho", "body": {"name": "Task\u200ebar"}})
+_out1 = _Cp1252OutFixed()
+_res1 = _run_loop([_ask], _out1)
+check("V1.3 worker reconfigures its response stream to utf-8",
+      _out1.reconfigured == ("utf-8", "backslashreplace"),
+      str(_out1.reconfigured))
+check("V1.3 a U+200E control name comes back intact",
+      bool(_res1) and _res1[0].get("ok") is True
+      and _res1[0]["controls"][0]["name"] == "Task\u200ebar", str(_res1))
+
+_out2 = _Cp1252Out()
+_res2 = _run_loop([_ask], _out2)
+check("V1.3 an unreconfigurable stream still answers instead of dying",
+      bool(_res2) and _res2[0].get("ok") is True
+      and _res2[0]["controls"][0]["name"] == "Task\u200ebar", str(_res2))
+
+_out3 = _Cp1252OutFixed()
+_res3 = _run_loop(["not json at all",
+                   _json.dumps({"op": "/testecho", "body": {"name": "after"}})],
+                  _out3)
+check("V1.3 bad JSON does not kill the worker",
+      len(_res3) == 2 and _res3[0].get("error") == "bad request"
+      and _res3[1].get("ok") is True, str(_res3))
+
+_log3 = open(d.WORKER_LOG).read() if os.path.exists(d.WORKER_LOG) else ""
+check("V1.3 the worker logs the response size on the real path",
+      "op=/testecho controls=1 bytes=" in _log3)
+_m = [l for l in _log3.splitlines() if "op=/testecho controls=1 bytes=" in l]
+_logged = int(_m[-1].split("bytes=")[1]) if _m else -1
+_written = _out3.parts[-1].rstrip("\n")
+check("V1.3 the logged size is the encoded byte count, not the character count",
+      _logged == len(_written.encode("utf-8")), "%s vs %s" % (_logged, len(_written.encode("utf-8"))))
+check("V1.3 a bad request is logged without a stale op", "op=None" in _log3)
+
+# The encode failure is produced by the real loop, not by a fake worker:
+# a handler returns a structure json.dumps cannot serialise.
+def _circular(_body):
+    a = {}
+    a["self"] = a
+    return {"ok": True, "controls": [a]}
+
+
+d.POST_VERBS["/circular"] = _circular
+_out4 = _Cp1252OutFixed()
+d._uia_exec_loop(stdin=io.StringIO(_json.dumps({"op": "/circular", "body": {}}) + "\n"),
+                 stdout=_out4)
+_res4 = [_json.loads(p) for p in _out4.parts]
+check("V1.3 an unencodable result comes back as worker_encode, not a death",
+      bool(_res4) and _res4[0].get("error") == "worker_encode"
+      and _res4[0].get("controls") == 1, str(_res4))
+check("V1.3 the encode failure is logged with its op and control count",
+      "encode failed op=/circular controls=1" in (
+          open(d.WORKER_LOG).read() if os.path.exists(d.WORKER_LOG) else ""))
+
+# HRESULT handling is a function now, so it is tested by calling it, not by
+# looking for a string in the source.
+check("V1.3 S_OK, S_FALSE and changed-mode all count as initialised",
+      d._com_hr_ok(0) and d._com_hr_ok(1) and d._com_hr_ok(0x80010106)
+      and d._com_hr_ok(-2147417850))
+check("V1.3 a real HRESULT failure is not counted as success",
+      not d._com_hr_ok(-2147467259) and not d._com_hr_ok(0x80070005))
+check("V1.4 driver version is 2.12.7", d.VERSION == "2.12.7")
+_src5 = open(os.path.join(HERE, "..", "driver", "driver.py")).read()
+check("V1.3 worker enables faulthandler to the err file",
+      "faulthandler.enable(file=_errf" in _src5)
+check("V1.3 parent reaps the worker before reading its exit code",
+      "self.proc.wait(timeout=2)" in _src5)
+
+
+# --- V1.4: large snapshots through the real worker; death is not hidden --
+# The laptop test failed snapshot past ~20 controls with a bare
+# worker_gone and stderr nobody could see. The channel itself must carry
+# limit 50/100/default(200) payloads through the real _uia_exec_loop in a
+# real subprocess, and a worker killed mid-call must surface its exit
+# code and stderr tail in the receipt, not just in a file.
+import threading as _th
+_wscript4 = os.path.join(_wd, "controls_worker.py")
+open(_wscript4, "w").write(
+    "import os, sys, time\n"
+    "sys.path.insert(0, %r)\n"
+    "import driver as d\n"
+    "def controls(body):\n"
+    "    n = body.get('limit', 200)\n"
+    "    if body.get('die'):\n"
+    "        sys.stderr.write('FAKE_NATIVE_FAULT limit=%%s\\n' %% n)\n"
+    "        sys.stderr.flush(); os._exit(3)\n"
+    "    if body.get('sleep'):\n"
+    "        sys.stderr.write('about to hang\\n'); sys.stderr.flush()\n"
+    "        time.sleep(30)\n"
+    "    ctrls = [{'index': i, 'title': 'Task\\u200ebar ' + 'x'*400 + str(i),\n"
+    "              'control_type': 'Button', 'class': 'C'*128, 'enabled': True,\n"
+    "              'offscreen': False, 'rect': [0, 0, 10, 10]}\n"
+    "             for i in range(n)]\n"
+    "    return {'ok': True, 'count': n, 'controls': ctrls}\n"
+    "d.POST_VERBS['/controls'] = controls\n"
+    "d._uia_exec_loop()\n"
+    % os.path.join(HERE, "..", "driver"))
+_w4 = d._UiaWorker(budget_s=10.0, cmd=[sys.executable, _wscript4])
+for _limit, _want in ((50, 50), (100, 100), (None, 200)):
+    _body = {} if _limit is None else {"limit": _limit}
+    _res, _st = _w4.call("/controls", _body)
+    check("V1.4 snapshot limit=%s through worker" % _limit,
+          _st == "ok" and _res.get("count") == _want
+          and len(_res.get("controls") or []) == _want, str(_st))
+_res, _st = _w4.call("/controls", {"limit": 50, "die": True})
+check("V1.4 worker death mid-snapshot returns worker_gone with exit",
+      _st == "error" and _res.get("reason") == "worker_gone"
+      and _res.get("worker_exit") == 3, str(_res))
+check("V1.4 worker stderr tail is in the receipt, not hidden",
+      "FAKE_NATIVE_FAULT limit=50" in (_res.get("worker_stderr_tail") or "")
+      and (_res.get("worker_stderr_bytes") or 0) > 0, str(_res))
+_log4 = open(d.WORKER_LOG).read() if os.path.exists(d.WORKER_LOG) else ""
+check("V1.4 worker log records death with stderr byte count",
+      "died op=/controls exit=3" in _log4 and "stderr_bytes=" in _log4)
+check("V1.4 worker log breadcrumbs op start",
+      "op start op=/controls" in _log4)
+_res, _st = _w4.call("/controls", {"limit": 50})
+check("V1.4 fresh worker serves next snapshot after death",
+      _st == "ok" and _res.get("count") == 50 and _w4.restarts >= 2)
+# External kill while a call is in flight (worker-kill fault).
+_kill_out = {}
+def _kill_call():
+    _kill_out["res"], _kill_out["st"] = _w4.call(
+        "/controls", {"limit": 100, "sleep": True})
+_kt = _th.Thread(target=_kill_call); _kt.start()
+for _ in range(100):
+    if _w4.alive() and _w4.last_op == "/controls":
+        break
+    _time.sleep(0.05)
+for _ in range(100):
+    try:
+        if b"about to hang" in open(d.WORKER_ERR, "rb").read():
+            break
+    except Exception:
+        pass
+    _time.sleep(0.05)
+_w4.proc.kill()
+_kt.join(timeout=10)
+check("V1.4 externally killed worker returns worker_gone with exit",
+      not _kt.is_alive() and _kill_out.get("st") == "error"
+      and _kill_out["res"].get("reason") == "worker_gone"
+      and _kill_out["res"].get("worker_exit") is not None,
+      str(_kill_out))
+check("V1.4 killed worker stderr tail is in the receipt",
+      "about to hang" in (_kill_out["res"].get("worker_stderr_tail") or ""),
+      str(_kill_out))
+_w4._kill()
+
+# Walk breadcrumbs: a native crash mid-tree leaves the last progress line.
+class _FakeRect:
+    left = top = 0; right = bottom = 10
+class _FakeInfo:
+    control_type = "Button"; is_password = False; is_offscreen = False
+    enabled = True
+class _FakeCtrl:
+    element_info = _FakeInfo()
+    def rectangle(self): return _FakeRect()
+    def window_text(self): return "btn"
+    def class_name(self): return "Button"
+class _FakeSpec:
+    def descendants(self): return [_FakeCtrl() for _ in range(25)]
+d._IN_WORKER[0] = True
+try:
+    _out, _nodes, _walked, _trunc = d._walk_controls(
+        _FakeSpec(), 1234, 200, False)
+finally:
+    d._IN_WORKER[0] = False
+check("V1.4 walk collects all 25 fake controls",
+      len(_out) == 25 and _walked == 25 and not _trunc)
+_log4 = open(d.WORKER_LOG).read() if os.path.exists(d.WORKER_LOG) else ""
+check("V1.4 walk breadcrumbs progress every ten controls",
+      "walk start hwnd=1234 limit=200" in _log4
+      and "walk progress walked=10 collected=10" in _log4
+      and "walk progress walked=20 collected=20" in _log4
+      and "walk done walked=25 collected=25" in _log4)
+
 if __name__ == "__main__":
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)

@@ -34,7 +34,8 @@ SNAPSHOT_TTL_S = 15.0
 
 REASONS = {"ok", "laptop_offline", "busy", "user_active",
            "stale_snapshot", "read_only_scope", "policy_denied",
-           "timeout", "driver_error", "audit_error", "config_error"}
+           "timeout", "driver_error", "audit_error", "config_error",
+           "emergency_stop", "target_changed", "budget_exceeded"}
 
 _DEFAULTS = {
     "socket_path": "/run/winpilot/bridge.sock",
@@ -159,7 +160,7 @@ TOOLS = {
     "win_screenshot":{"scope": "win:read",    "route": "/shot",     "props": {"scope": str, "window": str, "region": list}, "required": ["scope"]},
     "win_tabtext":   {"scope": "win:read",    "route": "/tabtext",  "props": {"window": str, "max_chars": int}, "required": ["window"]},
     "win_click":     {"scope": "win:control", "route": "/click",    "props": {"window": str, "node_id": int, "x": int, "y": int, "button": str}},
-    "win_type":      {"scope": "win:control", "route": "/type",     "props": {"text": str, "window": str, "press_enter": bool}, "required": ["text"]},
+    "win_type":      {"scope": "win:control", "route": "/type",     "props": {"text": str, "window": str, "control": str, "press_enter": bool}, "required": ["text"]},
     "win_key":       {"scope": "win:control", "route": "/key",      "props": {"keys": list, "window": str}, "required": ["keys"]},
     "win_scroll":    {"scope": "win:control", "route": "/scroll",   "props": {"direction": str, "amount": int, "x": int, "y": int, "window": str}, "required": ["direction", "x", "y"]},
 }
@@ -465,6 +466,8 @@ def validate(tool, args):
             return "argument %s must be finite" % k
     if "window" in args and _bad_string(args["window"], 200):
         return "argument window must be 1..200 printable chars"
+    if "control" in args and _bad_string(args["control"], 200):
+        return "argument control must be 1..200 printable chars"
     # Negative coordinates are valid (monitors left of/above the
     # primary). Bound magnitude so hostile ints die at the bridge.
     for k in ("x", "y"):
@@ -592,6 +595,10 @@ def build_payload(tool, args):
         payload = {"text": text}
         if "window" in args:
             payload["window"] = args["window"]
+        if "control" in args:
+            # Named control lets the driver resolve the read-back
+            # target exactly instead of the focused-element fallback.
+            payload["control"] = args["control"]
         return "/type", payload
     if tool == "win_key":
         payload = {"spec": key_spec(args["keys"])}
@@ -608,7 +615,32 @@ def build_payload(tool, args):
     raise ValueError("unknown tool")
 
 
-def upstream(tool, args):
+_CALLER_CTX = threading.local()
+
+
+def _set_caller(caller):
+    """Remember the caller for this request so the driver request can
+    carry its identity into the driver's own audit log."""
+    _CALLER_CTX.value = caller if isinstance(caller, str) else ""
+
+
+def _current_caller():
+    return getattr(_CALLER_CTX, "value", "")
+
+
+def _driver_headers(token, caller=None):
+    """Headers for one driver request. The caller label is the identity
+    the driver records in its own audit log; it is a label, not proof of
+    who called."""
+    headers = {"Content-Type": "application/json",
+               "X-Driver-Token": token}
+    caller = caller if caller is not None else _current_caller()
+    if isinstance(caller, str) and _CALLER_RE.match(caller):
+        headers["X-Driver-Caller"] = caller
+    return headers
+
+
+def upstream(tool, args, caller=None):
     if not _is_loopback_host(CFG.get("upstream_host")):
         raise ConfigError("upstream_host is not loopback; refusing")
     token = driver_token()
@@ -625,8 +657,7 @@ def upstream(tool, args):
     conn = http.client.HTTPConnection(
         CFG["upstream_host"], CFG["upstream_port"],
         timeout=remaining())
-    headers = {"Content-Type": "application/json",
-               "X-Driver-Token": token}
+    headers = _driver_headers(token, caller)
     try:
         conn.connect()
     except (ConnectionRefusedError, TimeoutError, OSError) as e:
@@ -807,7 +838,33 @@ def receipt_ok(tool, args, data):
             and _int_field(data, "walk_ms") and data["walk_ms"] >= 0
     if tool == "win_type":
         sent = len(args["text"]) + (1 if args.get("press_enter") else 0)
-        return _int_field(data, "chars") and data["chars"] == sent
+        if not (_int_field(data, "chars") and data["chars"] == sent):
+            return False
+        # Read-back receipt (driver 2.12.5+): four states, lengths
+        # only. Validated when present so a mixed-version pair
+        # still works; a malformed read-back is a malformed
+        # receipt, never silently forwarded.
+        if "readback_status" in data:
+            status = data["readback_status"]
+            if status not in ("matched", "mismatch",
+                              "skipped_sensitive", "unsupported"):
+                return False
+            if not _int_field(data, "expected_len") \
+                    or data["expected_len"] != sent:
+                return False
+            observed = data.get("observed_len")
+            if status in ("matched", "mismatch"):
+                if not _int_field(data, "observed_len") \
+                        or observed < 0:
+                    return False
+            elif observed is not None:
+                return False
+            if "readback_repaired_len" in data:
+                repaired = data["readback_repaired_len"]
+                if not _int_field(data, "readback_repaired_len") \
+                        or not (0 < repaired <= sent):
+                    return False
+        return True
     if tool == "win_click":
         if "node_id" in args:
             return _int_field(data, "index") \
@@ -893,6 +950,7 @@ def handle(req):
     args_hash = hashlib.sha256(json.dumps(
         args_for_hash, sort_keys=True, ensure_ascii=True,
         default=str).encode("ascii")).hexdigest()
+    _set_caller(caller)
     audit_caller = caller if isinstance(caller, str) \
         and _CALLER_RE.match(caller) else "<invalid>"
 
@@ -908,7 +966,11 @@ def handle(req):
     def done(env, may_have_executed=False):
         """Outcome audit, outside every lock. Audit failure after a
         possible execution is unknown/audit_error, never not_sent;
-        before any dispatch it is not_sent/audit_error."""
+        before any dispatch it is not_sent/audit_error.
+
+        Also clears the caller context: a pooled thread must not carry
+        one request's caller into the next."""
+        _set_caller("")
         try:
             record("outcome", env)
         except AuditError:
@@ -1068,6 +1130,18 @@ def _classify(tool, args, status, data, is_control, request_id):
                         request_id=request_id), False
     if status == 409:
         reason = data.get("reason")
+        if reason == "emergency_stop":
+            return envelope("not_sent", "emergency_stop",
+                            {"reason": "emergency_stop",
+                             "latched_at": data.get("latched_at")},
+                            focus_restored=fr, idle_ms=idle,
+                            request_id=request_id), False
+        if reason == "target_changed" and data.get("not_dispatched") is True:
+            return envelope("not_sent", "target_changed",
+                            {"reason": "target_changed",
+                             "decided_from": data.get("decided_from")},
+                            focus_restored=fr, idle_ms=idle,
+                            request_id=request_id), False
         if reason == "user_active" or data.get("error") == "USER_ACTIVE":
             return envelope("not_sent", "user_active", {},
                             focus_restored=fr, idle_ms=idle,
@@ -1076,6 +1150,12 @@ def _classify(tool, args, status, data, is_control, request_id):
                         {"status": 409,
                          "error": sanitize_error(
                              data.get("error") or "conflict")},
+                        focus_restored=fr, idle_ms=idle,
+                        request_id=request_id), False
+    if status == 504 and data.get("reason") == "budget_exceeded":
+        return envelope("unknown", "budget_exceeded",
+                        {"reason": "budget_exceeded",
+                         "budget_ms": data.get("budget_ms")},
                         focus_restored=fr, idle_ms=idle,
                         request_id=request_id), False
     if status == 403:

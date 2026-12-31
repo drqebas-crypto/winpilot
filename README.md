@@ -1,5 +1,7 @@
 # Winpilot
 
+Canonical repository: **https://github.com/drqebas-crypto/winpilot** (this one). `WinPilot.Mcp` and `JeremyWangCY/win-pilot` are different projects that share a similar name.
+
 Auditable, zero-telemetry Python UI Automation driver and
 SSH-bridged agent bridge for Windows. Source-only (no unsigned
 binaries), no public tunnels, no raw shell tool, local read-only
@@ -428,3 +430,67 @@ the snapshot store, so it can be clicked from directly — and
 same index with the new hash without re-reading its title. Two
 stale_refs in a row on one target: stop and report. The driver
 never retries or re-targets itself.
+
+## V1 control boundary (driver 2.12.7)
+
+What V1 adds, and what it deliberately does not:
+
+- **Latched emergency stop.** Three Esc taps, each gap under 400 ms, latch the
+  driver: a `winpilot-stop.latch` file in the driver home, written so
+  a restart or watchdog cycle cannot clear it. It is mode 0600 on POSIX; on
+  Windows it relies on the driver home's own privacy, which startup already
+  refuses unless it is private. Every control verb then answers
+  `not_sent` with reason `emergency_stop`. Double-Esc is deliberately not used:
+  it fires during ordinary Windows use (closing nested dialogs). Esc the driver
+  itself just sent is ignored, so a key verb cannot latch a stop. The latch is
+  cleared only by `driver.py --clear-stop` on the laptop; there is no HTTP verb
+  on the driver or the bridge that clears it.
+- **Per-request time budget, recyclable UIA worker.** A hung COM/UIA call in a
+  Python thread cannot be interrupted, so UIA verbs can run in a worker process
+  (`WINPILOT_UIA_WORKER=1`). A call that overruns `WINPILOT_TIME_BUDGET_MS`
+  (default 8000) kills the worker and starts a fresh one before the device lock
+  is released, and the caller gets `unknown` with reason `budget_exceeded`.
+  Snapshots live in the worker and die with it, so callers take a fresh
+  snapshot instead of acting on a wedged tree. The worker is off by default in
+  V1 until it is validated on the laptop. Its response channel is UTF-8 in both
+  directions and falls back to an ASCII payload if a stream cannot be
+  reconfigured, because a single character outside cp1252 (a U+200E in a
+  Taskbar control name) used to close stdout and look like a native crash: no
+  stderr, no WER event, exit code 0. Every response is logged with its op,
+  control count and byte size, and a COM initialisation that fails is logged as
+  a failure. A worker that dies mid-call (the laptop snapshot failure past
+  ~20 controls) no longer returns a bare `worker_gone`: the receipt carries
+  the exit code, the byte count and a bounded, path-redacted tail of the
+  worker's stderr, and the worker log breadcrumbs each op start and every
+  ten collected controls during a tree walk, so the last line before a
+  native crash says where it died.
+- **Target identity validation.** A snapshot records hwnd, process id and image
+  name; an act re-reads them and refuses with `not_sent` / `target_changed` when
+  the window or process behind the target changed. An identity that cannot be
+  read is unknown, never drift. Identity is checked on `/click` and on `/type`
+  when it acts through a snapshot; no other verb acts on a snapshot target, so
+  the boundary is those two.
+- **Read-back on `type`.** After typing, the driver reads the field back and
+  reports one of `matched`, `mismatch`, `skipped_sensitive`, `unsupported`,
+  with `expected_len` and `observed_len` (lengths only). The target is the
+  named control (`win_type` `control`, with `window`) or snapshot node when
+  given, else the focused element; the text is read through ValuePattern or
+  TextPattern, whichever the control exposes. `unsupported` means no
+  control resolved or its text could not be read. The text itself never
+  leaves the laptop; password fields are skipped, never read. The bridge
+  validates the read-back shape when present and refuses a malformed one.
+- **`/plan` is a debug tool.** It resolves what a verb would act on and returns
+  a `dry_run` receipt. It gates nothing: the bridge never requires a plan
+  receipt before control, because with no HUD a receipt nobody reads is
+  theater.
+- **Caller identity in the audit log.** The bridge sends `X-Driver-Caller`, and
+  the driver records a sanitised caller with each activity line. The header is
+  the only source: a `caller` field in the body is ignored, because any token
+  holder could set it. It is a label for the audit trail, not proof of who
+  called.
+- **Veto before side effect.** The tests assert the readonly check, the
+  human-yield veto and the latched stop are all evaluated before any handler
+  runs.
+
+Parked for later: one-app session scoping, the scope notice, and an
+agent-facing install document.
