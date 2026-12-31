@@ -1083,7 +1083,7 @@ try:
     d._mouse_click=lambda *a,**k: None; d._mouse_move=lambda *a,**k: None
     d._send_mouse=lambda *a,**k: None; d.ensure_foreground=lambda *a,**k: None
     d.virtual_desktop=lambda: {"x":0,"y":0,"w":1920,"h":1080}
-    d._send_unicode_text=lambda t: None; d._clipboard_set_text=lambda t: None
+    d._send_unicode_text=lambda t,**k: None; d._clipboard_set_text=lambda t: None
     d.time.sleep=lambda *_a: None; d._LOOP_MAP.clear()
     _r=d.clickxy({"x":10,"y":20,"button":"right"})
     check("receipt clickxy echo x/y/button+focus bool",
