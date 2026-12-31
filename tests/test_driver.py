@@ -466,17 +466,11 @@ try:
     # typing still succeeds and nothing can be left behind.
     _orig_cs = d._clipboard_set_text
     _orig_sut = d._send_unicode_text
-    _orig_foc = d._focused_element
     def _clipboard_forbidden(*a, **k):
         raise AssertionError("clipboard must not be touched")
     d._clipboard_set_text = _clipboard_forbidden
-    # Pin the plain paced path: this block is about the clipboard, not
-    # read-back. On Windows a real focused control exists, which would
-    # take the chunked closed-loop path and read back a control the
-    # stubbed sender never types into.
-    d._focused_element = lambda: None
     _typed = []
-    d._send_unicode_text = lambda t, **k: _typed.append(t)
+    d._send_unicode_text = lambda t: _typed.append(t)
     try:
         _r = d.type_text({"text": "hello"})
         check("type succeeds clipboard untouched",
@@ -484,7 +478,7 @@ try:
               str(_r))
         # Typing failure -> PostInputError, clipboard still
         # untouched (no temporary text can remain anywhere).
-        def _type_fail(t, **k):
+        def _type_fail(t):
             raise OSError("SendInput keyboard sent 0 of 10")
         d._send_unicode_text = _type_fail
         try:
@@ -496,7 +490,7 @@ try:
         check("type send failure is PostInputError", _r)
         # Non-string / oversize refused pre-input, sender unused.
         _typed.clear()
-        d._send_unicode_text = lambda t, **k: _typed.append(t)
+        d._send_unicode_text = lambda t: _typed.append(t)
         check("type non-string refused",
               d.type_text({"text": 123})["ok"] is False and _typed == [])
         check("type oversize refused",
@@ -507,7 +501,6 @@ try:
     finally:
         d._clipboard_set_text = _orig_cs
         d._send_unicode_text = _orig_sut
-        d._focused_element = _orig_foc
     try:
         d.key({"spec": "{ENTER}"}); _r = False
     except d.PostInputError:
@@ -1083,7 +1076,7 @@ try:
     d._mouse_click=lambda *a,**k: None; d._mouse_move=lambda *a,**k: None
     d._send_mouse=lambda *a,**k: None; d.ensure_foreground=lambda *a,**k: None
     d.virtual_desktop=lambda: {"x":0,"y":0,"w":1920,"h":1080}
-    d._send_unicode_text=lambda t,**k: None; d._clipboard_set_text=lambda t: None
+    d._send_unicode_text=lambda t: None; d._clipboard_set_text=lambda t: None
     d.time.sleep=lambda *_a: None; d._LOOP_MAP.clear()
     _r=d.clickxy({"x":10,"y":20,"button":"right"})
     check("receipt clickxy echo x/y/button+focus bool",
