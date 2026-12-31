@@ -403,8 +403,6 @@ def _modal_state(hwnd):
     popup = None
     blocked = False
     try:
-        if not win32gui.IsWindow(hwnd):
-            return None
         if not win32gui.IsWindowEnabled(hwnd):
             blocked = True
     except Exception:
