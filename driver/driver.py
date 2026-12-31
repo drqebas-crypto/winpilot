@@ -3217,10 +3217,9 @@ def type_text(body):
     except BaseException as e:
         _clear_key_evidence()
         raise PostInputError("type failed after input started: %s" % e) from e
-    finally:
-        if caps_was_on:
-            _send_key_events([(0x14, 0, 0), (0x14, 0, _KEYEVENTF_KEYUP)])
     _clear_key_evidence()
+    if caps_was_on:
+        _send_key_events([(0x14, 0, 0), (0x14, 0, _KEYEVENTF_KEYUP)])
     if rb_el is None and not (isinstance(body.get("snapshot"), str)
                               or isinstance(body.get("control"), str)):
         # Focus can settle on the edit control during typing; one
