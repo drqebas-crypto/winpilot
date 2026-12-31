@@ -1210,7 +1210,8 @@ check("V1 latch writes a record", isinstance(_rec, dict) and _rec.get("latched")
 _st = d.stop_latched()
 check("V1 latch is read back from disk",
       bool(_st) and _st.get("reason") == "test" and _st.get("trigger") == "esc3")
-check("V1 latch file is private", (os.stat(_latch).st_mode & 0o777) == 0o600)
+if os.name != "nt":
+    check("V1 latch file is private", (os.stat(_latch).st_mode & 0o777) == 0o600)
 d._clear_stop_latch()
 check("V1 local clear removes the latch", d.stop_latched() is None)
 with open(_latch, "w") as f:
