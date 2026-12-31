@@ -21,6 +21,10 @@ Control verbs (POST):
   /drag    {x1, y1, x2, y2}                  press-move-release
   /type    {text}                            literal text (unicode SendInput)
   /key     {spec}                            send_keys spec, e.g. "^c", "%{F4}"
+                                            (receipt carries active HKL + Caps)
+  /wait_for {predicate, target, timeout_ms}  bounded read-only poll:
+                                            target_ready | target_gone |
+                                            state_changed
   /launch  {app}                             start allowlisted app only
   /focus   {window}                          bring window to front
   /close   {window}                          WM_CLOSE (app may prompt)
@@ -65,6 +69,7 @@ import json
 import os
 import re
 import queue
+import socket
 import subprocess
 import sys
 import time
@@ -94,16 +99,17 @@ except Exception:
 SHOT_DIR = os.path.join(HOME, "shots")
 LOG = os.path.join(HOME, "winpilot.log")
 ACTIVITY = os.path.join(HOME, "winpilot-activity.jsonl")
+RECEIPTS = os.path.join(HOME, "receipts.jsonl")
 MODE_FILE = os.path.join(HOME, "winpilot-mode.txt")
 TOKEN_FILE = os.path.join(HOME, "winpilot-token.txt")
-VERSION = "2.12.7"
+VERSION = "2.13.0"
 STARTED = time.time()
 CONTROL_VERBS = {
     "/click", "/clickxy", "/move", "/scroll", "/drag", "/type", "/key",
     "/launch", "/focus", "/close", "/clipboard", "/mode",
 }
 TOKEN_VERBS = CONTROL_VERBS | {"/tabtext", "/shot", "/controls",
-                               "/windows", "/plan"}
+                               "/windows", "/plan", "/wait_for"}
 _MUTATION_LOCK = threading.Lock()  # serialises dispatch (threaded server)
 _SHOT_LOCK = threading.Lock()
 _ACTIVITY_LOCK = threading.Lock()
@@ -157,6 +163,328 @@ def _snap_issue():
 def _snap_last():
     with _SNAP_SEQ_LOCK:
         return _SNAP_SEQ[0]
+
+
+# --- v0.2: per-window epoch ------------------------------------------------
+# One monotonic counter per hwnd, prefixed with the daemon-boot id so an
+# epoch minted before a driver restart can never collide with a fresh
+# 1, 2, 3. Per-hwnd, not global: work on window B must not invalidate a
+# snapshot of window A. Bumped when a mutating verb executes against the
+# window, and when a snapshot or wait_for probe observes a changed tree
+# hash, title or bounding rect. Checking it is an O(1) dict read, which
+# is why the epoch fence does not need a full tree re-walk.
+_EPOCH = {}                  # hwnd -> {seq, hash, title, rect}
+_EPOCH_LOCK = threading.Lock()
+_EPOCH_MAX = 256
+BOOT_TAG = _BOOT_ID[:4]
+
+
+def _epoch_name(seq):
+    return "ep_%s_%06d" % (BOOT_TAG, int(seq))
+
+
+def _epoch_current(hwnd):
+    with _EPOCH_LOCK:
+        ent = _EPOCH.get(hwnd)
+        return _epoch_name(ent["seq"]) if ent else None
+
+
+def _epoch_bump(hwnd, tree_hash=None, title=None, rect=None, observe=False):
+    """Advance one window's epoch; observe=True only bumps on drift.
+
+    observe=True is the probe form: a snapshot or wait_for that finds
+    the tree hash, title and rect unchanged leaves the epoch alone, so
+    repeated reads do not churn the fence. observe=False is the
+    execution form: a mutating verb that ran against the window always
+    advances it, even when the tree looks identical afterwards.
+    """
+    if not hwnd or not _is_int(hwnd):
+        return None
+    with _EPOCH_LOCK:
+        ent = _EPOCH.get(hwnd)
+        if ent is None:
+            ent = {"seq": 1, "hash": tree_hash, "title": title,
+                   "rect": rect}
+            _EPOCH[hwnd] = ent
+        else:
+            drift = observe and (
+                (tree_hash is not None and ent.get("hash") is not None
+                 and tree_hash != ent.get("hash"))
+                or (title is not None and ent.get("title") is not None
+                    and title != ent.get("title"))
+                or (rect is not None and ent.get("rect") is not None
+                    and rect != ent.get("rect")))
+            if not observe or drift:
+                ent["seq"] += 1
+            if tree_hash is not None:
+                ent["hash"] = tree_hash
+            if title is not None:
+                ent["title"] = title
+            if rect is not None:
+                ent["rect"] = rect
+        while len(_EPOCH) > _EPOCH_MAX:
+            _EPOCH.pop(next(iter(_EPOCH)), None)
+        return _epoch_name(ent["seq"])
+
+
+def _epoch_evict(hwnd):
+    with _EPOCH_LOCK:
+        _EPOCH.pop(hwnd, None)
+
+
+def _epoch_adopt(hwnd, name):
+    """Mirror an epoch the UIA worker reported for a window.
+
+    With the worker enabled, snapshots and acts run in another process,
+    so its counter is the authoritative one; without this the main
+    process (which serves wait_for) reports a different prefix and the
+    two disagree - seen live as ep_8f66 from wait_for against ep_e00f
+    from /controls.
+    """
+    if not hwnd or not isinstance(name, str) or not _is_int(hwnd):
+        return
+    m = re.fullmatch(r"ep_([0-9a-f]{4})_(\d{6})", name)
+    if not m:
+        return
+    with _EPOCH_LOCK:
+        ent = _EPOCH.get(hwnd)
+        if ent is None:
+            _EPOCH[hwnd] = {"seq": int(m.group(2)), "hash": None,
+                            "title": None, "rect": None}
+        elif m.group(1) == BOOT_TAG and int(m.group(2)) > ent["seq"]:
+            ent["seq"] = int(m.group(2))
+
+
+def _window_rect(hwnd):
+    try:
+        import win32gui
+        return tuple(win32gui.GetWindowRect(hwnd))
+    except Exception:
+        return None
+
+
+def _epoch_refusal(expected, current):
+    return {"ok": False, "error": "not_sent", "reason": "stale_snapshot",
+            "not_dispatched": True, "expected_epoch": expected,
+            "window_epoch": current,
+            "legacy_error": "window_epoch moved since the snapshot; "
+                            "take a fresh /controls"}
+
+
+# --- v0.2: modal-block detection (gate 6) ---------------------------------
+# A popup over the target makes every element click and every keystroke
+# land somewhere else. Detected three ways, because each one alone misses
+# cases: the owner window is disabled, or Windows reports an active popup
+# that is visible and enabled, or UIA reports the window as blocked by a
+# modal. Privacy: the modal's body text is never read, the title is
+# regex-redacted, buttons are capped, and a denylisted or unreadable
+# (elevated/UIPI) dialog is described only as sensitive_or_elevated.
+MODAL_DENY_PROCESS = {
+    "credentialuibroker.exe", "consent.exe", "logonui.exe",
+    "useraccountcontrol.exe",
+}
+MODAL_DENY_CLASS = {"credential dialog xaml host", "shelldll_credentials",
+                    "shelldll_logonui"}
+MODAL_TITLE_MAX = 64
+MODAL_BUTTON_MAX = 6
+MODAL_BUTTON_CHARS = 24
+_MODAL_SECRET_RE = re.compile(
+    r"[\w.+-]+@[\w-]+\.[\w.]+"      # email address
+    r"|\+?\d[\d\s().-]{5,}"          # phone-number shaped
+    r"|\b\d{6,}\b"                    # long digit run
+    r"|\b[A-Fa-f0-9]{24,}\b")         # token / hash shaped
+
+
+def _hwnd_str(hwnd):
+    try:
+        return "0x%08X" % int(hwnd)
+    except Exception:
+        return ""
+
+
+def _modal_redact_text(value, limit=MODAL_TITLE_MAX):
+    t = " ".join(str(value or "").split())
+    return _MODAL_SECRET_RE.sub("[redacted]", t)[:limit]
+
+
+def _process_basename(pid):
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFO
+        if not h:
+            return None
+        try:
+            size = wintypes.DWORD(260)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not k32.QueryFullProcessImageNameW(
+                    h, 0, buf, ctypes.byref(size)):
+                return None
+            return os.path.basename(buf.value) or None
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return None
+
+
+def _sensitive_modal(hwnd):
+    return {"hwnd": _hwnd_str(hwnd), "process": None,
+            "class": "sensitive_or_elevated", "title_redacted": None,
+            "buttons": [], "redacted": True, "_title_sha256": None}
+
+
+def _modal_buttons(mhwnd):
+    """Top-level Button labels only, capped and redacted. Never body text."""
+    out = []
+    try:
+        from pywinauto import Desktop
+        dlg = Desktop(backend="uia").window(handle=mhwnd)
+        for b in dlg.descendants(control_type="Button"):
+            try:
+                label = (b.window_text() or "").strip()
+            except Exception:
+                continue
+            if label:
+                out.append(_modal_redact_text(label, MODAL_BUTTON_CHARS))
+            if len(out) >= MODAL_BUTTON_MAX:
+                break
+    except Exception:
+        return []
+    return out[:MODAL_BUTTON_MAX]
+
+
+def _modal_record(mhwnd):
+    try:
+        import win32gui
+        import win32process
+        cls = (win32gui.GetClassName(mhwnd) or "")[:64]
+        raw_title = win32gui.GetWindowText(mhwnd) or ""
+        _, pid = win32process.GetWindowThreadProcessId(mhwnd)
+    except Exception:
+        return _sensitive_modal(mhwnd)
+    proc = _process_basename(pid) if pid else None
+    if not proc or proc.lower() in MODAL_DENY_PROCESS \
+            or (cls or "").lower() in MODAL_DENY_CLASS:
+        return _sensitive_modal(mhwnd)
+    rec = {"hwnd": _hwnd_str(mhwnd), "process": proc,
+           "class": cls or "unknown",
+           "title_redacted": _modal_redact_text(raw_title),
+           "buttons": _modal_buttons(mhwnd), "redacted": False}
+    rec["_title_sha256"] = hashlib.sha256(
+        raw_title.encode("utf-8", "replace")).hexdigest()
+    return rec
+
+
+def _uia_blocked_by_modal(hwnd):
+    """Third check: UIA WindowInteractionState == BlockedByModalWindow."""
+    try:
+        import comtypes.client
+        from comtypes.gen import UIAutomationClient as UIA
+        uia = comtypes.client.CreateObject(
+            UIA.CUIAutomation, interface=UIA.IUIAutomation)
+        el = uia.ElementFromHandle(hwnd)
+        if el is None:
+            return False
+        return int(el.CurrentWindowInteractionState) == \
+            int(UIA.BlockedByModalWindow)
+    except Exception:
+        return False
+
+
+def _modal_state(hwnd):
+    """Three-way modal check on hwnd: redacted modal record or None."""
+    if not hwnd or not _is_int(hwnd):
+        return None
+    try:
+        import win32gui
+    except Exception:
+        return None
+    popup = None
+    blocked = False
+    try:
+        if not win32gui.IsWindowEnabled(hwnd):
+            blocked = True
+    except Exception:
+        return None
+    try:
+        p = win32gui.GetLastActivePopup(hwnd)
+        if p and p != hwnd and win32gui.IsWindowVisible(p) \
+                and win32gui.IsWindowEnabled(p):
+            blocked = True
+            popup = p
+    except Exception:
+        pass
+    if not blocked:
+        blocked = _uia_blocked_by_modal(hwnd)
+    if not blocked:
+        return None
+    return _modal_record(popup or hwnd)
+
+
+def _modal_audit(rec):
+    """receipts.jsonl: handle, process, class, title hash, redacted only."""
+    line = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "verb": "modal_block",
+            "modal_hwnd": rec.get("hwnd"),
+            "modal_process": rec.get("process"),
+            "modal_class": rec.get("class"),
+            "modal_title_sha256": rec.get("_title_sha256"),
+            "redacted": bool(rec.get("redacted", True))}
+    try:
+        with _ACTIVITY_LOCK:
+            if _is_reparse(RECEIPTS):
+                return
+            with _open_append_nofollow(RECEIPTS) as f:
+                f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _modal_refusal(rec, epoch):
+    modal = {k: v for k, v in rec.items() if not k.startswith("_")}
+    return {"ok": False, "error": "not_sent", "reason": "blocked_by_modal",
+            "not_dispatched": True, "window_epoch": epoch,
+            "modal": modal,
+            "legacy_error": "a modal window is blocking the target; "
+                            "dismiss it, then take a fresh /controls"}
+
+
+def _target_hwnd(body, snap=None, hwnd=None):
+    """The window an element-targeted verb is aimed at, or None."""
+    if hwnd is None and isinstance(snap, dict):
+        hwnd = snap.get("hwnd")
+    if hwnd is None and isinstance(body, dict):
+        hint = body.get("window")
+        if isinstance(hint, str) and hint.strip():
+            try:
+                spec = find_window_spec(hint.strip())
+                if spec is not None:
+                    hwnd = _window_hwnd(spec)
+            except Exception:
+                hwnd = None
+    return hwnd if (hwnd and _is_int(hwnd)) else None
+
+
+def _pre_input_gate(body, hwnd):
+    """Gate 6 then gate 7, before any focus change or input. None = pass.
+
+    Modal before epoch on purpose: a popup returns the actionable
+    blocked_by_modal instead of a generic stale_snapshot, which would
+    trap the caller in a re-snapshot loop that never clears.
+    """
+    if not hwnd:
+        return None
+    rec = _modal_state(hwnd)
+    if rec:
+        _modal_audit(rec)
+        return _modal_refusal(rec, _epoch_current(hwnd))
+    expected = body.get("expected_epoch") if isinstance(body, dict) else None
+    if expected is not None:
+        current = _epoch_current(hwnd)
+        if not isinstance(expected, str) or expected != current:
+            return _epoch_refusal(expected, current)
+    return None
 
 
 def _md_escape(label):
@@ -368,6 +696,12 @@ def _control_text(el):
         cands.append(v)
     if not cands:
         return None
+    # ValuePattern carries logical order; TextPattern can return
+    # visual (bidi-reordered) text for mixed Arabic/English, which
+    # made exact typing read back as mismatch (live 2026-12-31).
+    # cands[0]/[1] are the ValuePattern reads when present.
+    if cands and cands[0]:
+        return cands[0]
     return max(cands, key=len)
 
 
@@ -459,6 +793,37 @@ INTERACTIVE_TYPES = {
 }
 
 
+_SURROGATE_MIN, _SURROGATE_MAX = 0xD800, 0xDFFF
+
+
+def _scrub_surrogates(text):
+    """Replace lone surrogates with U+FFFD.
+
+    A control's text can hold a broken surrogate pair (the live G6
+    run produced one), and a lone surrogate makes the whole JSON
+    response unencodable - one bad character in one window then
+    broke every read of that window.
+    """
+    if not any(_SURROGATE_MIN <= ord(c) <= _SURROGATE_MAX for c in text):
+        return text
+    return "".join("\ufffd" if _SURROGATE_MIN <= ord(c) <= _SURROGATE_MAX
+                   else c for c in text)
+
+
+def _json_safe(obj, depth=0):
+    """Bounded copy of a response with every string scrubbed."""
+    if depth > 12:
+        return obj
+    if isinstance(obj, str):
+        return _scrub_surrogates(obj)
+    if isinstance(obj, dict):
+        return {_scrub_surrogates(str(k)): _json_safe(v, depth + 1)
+                for k, v in list(obj.items())[:20000]}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v, depth + 1) for v in list(obj)[:20000]]
+    return obj
+
+
 def _open_append_nofollow(path):
     if _is_reparse(path):
         raise PermissionError("refusing symlink/reparse log path")
@@ -473,7 +838,7 @@ def log(msg):
     try:
         with _ACTIVITY_LOCK:
             with _open_append_nofollow(LOG) as f:
-                f.write(_safe_error(msg)[:2000] + "\n")
+                f.write(_scrub_surrogates(_safe_error(msg)[:2000]) + "\n")
     except Exception:
         pass
 
@@ -508,7 +873,8 @@ def activity(verb, detail, ok, ms, caller=""):
             if cid:
                 rec["caller"] = cid
             with _open_append_nofollow(ACTIVITY) as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                f.write(json.dumps(_json_safe(rec), ensure_ascii=False)
+                        + "\n")
     except Exception:
         pass
 
@@ -686,8 +1052,17 @@ class _UiaWorker:
                     q.put("")
 
             threading.Thread(target=_read, daemon=True).start()
+            budget = self.budget_s
+            if op == "/type" and isinstance(body, dict):
+                n = len(body.get("text") or "")
+                # Typing is deterministic pacing, not a hung UIA call:
+                # budget must cover chars*gap/batch plus read-back, or
+                # long exact text is killed mid-type (681 chars at
+                # 20 ms = 13.6 s > 8 s default, live 2026-12-31).
+                est = n * (TYPE_GAP_S / TYPE_BATCH + 0.05) + 45.0
+                budget = max(budget, min(est, 300.0))
             try:
-                line = q.get(timeout=self.budget_s)
+                line = q.get(timeout=budget)
             except queue.Empty:
                 self._kill()
                 tail, nbytes = _worker_stderr_tail(self.err_offset)
@@ -701,7 +1076,7 @@ class _UiaWorker:
                                 % (op, _safe_error(str(e))))
                 out = {"ok": False, "error": "unknown",
                        "reason": "budget_exceeded",
-                       "budget_ms": int(self.budget_s * 1000),
+                       "budget_ms": int(budget * 1000),
                        "not_dispatched": False,
                        "worker_stderr_bytes": nbytes}
                 if tail:
@@ -1934,14 +2309,16 @@ def _take_snapshot(spec, hwnd, title, limit, interactive,
     snap_hash = hashlib.sha256(json.dumps(
         [hwnd, [(n["title"], n["control_type"], n["class"],
                  n["enabled"], n["rect"]) for n in out]],
-        ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        ensure_ascii=False).encode("utf-8", "replace")).hexdigest()[:16]
     snap_id = uuid.uuid4().hex
     seq = _snap_issue()
+    epoch = _epoch_bump(hwnd, tree_hash=snap_hash, title=title,
+                        rect=_window_rect(hwnd), observe=True)
     snap = {"id": snap_id, "hwnd": hwnd, "title": title,
             "ts": time.time(), "ts_mono": time.monotonic(),
             "hash": snap_hash, "nodes": nodes, "spec": spec,
             "limit": limit, "truncated": truncated, "seq": seq,
-            "interactive": interactive,
+            "interactive": interactive, "epoch": epoch,
             "identity": _proc_identity(hwnd)}
     _SNAPSHOT.update(snap)
     _SNAPSHOTS[snap_id] = snap
@@ -1956,6 +2333,7 @@ def _take_snapshot(spec, hwnd, title, limit, interactive,
     resp = {"ok": True, "snapshot": snap_id, "hwnd": hwnd,
             "window": title, "hash": snap_hash, "tree_hash": snap_hash,
             "seq": seq, "boot_id": _BOOT_ID,
+            "window_epoch": epoch,
             "taken_ms": int(time.time() * 1000),
             "count": len(out),
             "walked": walked, "truncated": truncated,
@@ -2083,6 +2461,11 @@ def click(body):
         if drift:
             return _target_changed(caller_seq, snap.get("hash"),
                                    _snapshot_identity(snap))
+        # v0.2 gates 6 and 7: modal block, then epoch fence, both before
+        # any focus change or input reaches the window.
+        gate = _pre_input_gate(body, hwnd)
+        if gate:
+            return gate
         if caller_seq is not None and (
                 body.get("boot_id") not in (None, _BOOT_ID)
                 or caller_seq < snap.get("seq", caller_seq)):
@@ -2144,9 +2527,11 @@ def click(body):
         except PreInputError as e:
             return _refuse(str(e))
         _mouse_click(cx, cy, "left", False)
+        epoch = _epoch_bump(hwnd)
         restored = _restore_focus_state(prior)
         return {"ok": True, "method": "index-coords", "x": cx, "y": cy,
-                "index": idx, "control": node["title"],
+                "index": idx, "control": node["title"], "hwnd": hwnd,
+                "window_epoch": epoch,
                 "focus_restored": restored, "_dispatched": True}
     # Named click: actually click named control or refuse cleanly.
     try:
@@ -2169,6 +2554,9 @@ def click(body):
         return _refuse("window closed during tree walk")
     if truncated and walked >= 2000:
         return _refuse("control search truncated; use /controls snapshot")
+    gate = _pre_input_gate(body, hwnd)
+    if gate:
+        return gate
     needle = control.casefold()
     matches = [n for n in nodes
                if n["title"].casefold() == needle
@@ -2205,6 +2593,8 @@ def click(body):
         return _refuse(str(e))
     result = _click_element(node["el"])
     result["control"] = node["title"]
+    result["hwnd"] = hwnd
+    result["window_epoch"] = _epoch_bump(hwnd)
     result["focus_restored"] = _restore_focus_state(prior)
     return result
 
@@ -2459,6 +2849,9 @@ def _clipboard_set_text(text):
         win32clipboard.CloseClipboard()
 
 
+TYPE_GAP_S = int(os.environ.get("WINPILOT_TYPE_GAP_MS", "8")) / 1000.0
+TYPE_BATCH = max(1, min(64, int(os.environ.get("WINPILOT_TYPE_BATCH", "1"))))
+TYPE_SETTLE_S = int(os.environ.get("WINPILOT_TYPE_SETTLE_MS", "20")) / 1000.0
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_UNICODE = 0x0004
 _VK_RETURN = 0x0D
@@ -2494,11 +2887,26 @@ def _unicode_key_events(text):
             events.append((vk, 0, _KEYEVENTF_KEYUP))
         else:
             raw = ch.encode("utf-16-le")
-            for j in range(0, len(raw), 2):
-                unit = raw[j] | (raw[j + 1] << 8)
-                events.append((0, unit, _KEYEVENTF_UNICODE))
-                events.append((0, unit,
+            units = [raw[j] | (raw[j + 1] << 8)
+                     for j in range(0, len(raw), 2)]
+            if len(units) == 2:
+                # A surrogate pair goes down together and comes up
+                # together. Down/up/down/up delivers two lone
+                # surrogates, and the app stores a broken pair: the
+                # live G6 run on 2.12.7 typed one astral emoji into
+                # Notepad and the field held two dangling units, so
+                # even reading that window back failed.
+                events.append((0, units[0], _KEYEVENTF_UNICODE))
+                events.append((0, units[1], _KEYEVENTF_UNICODE))
+                events.append((0, units[0],
                                _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP))
+                events.append((0, units[1],
+                               _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP))
+            else:
+                for unit in units:
+                    events.append((0, unit, _KEYEVENTF_UNICODE))
+                    events.append((0, unit,
+                                   _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP))
         i += 1
     return events
 
@@ -2541,22 +2949,25 @@ def _validate_type_text(text):
                 "control character U+%04X refused" % o)
 
 
-def _send_unicode_text(text, sleep=None):
+def _send_unicode_text(text, sleep=None, gap_s=None, astral_s=0.05):
     _validate_type_text(text)
     sleep = sleep or time.sleep
-    # Chunk by codepoints (surrogate-safe), recheck between chunks.
-    # Pace the input: r10 sent 512-event SendInput batches with no
-    # delay and the laptop canary truncated (read-back honest
-    # mismatch, observed shorter than expected) — the app's input
-    # queue drops/coalesces unicode key events delivered in one
-    # burst. Small batches (<=16 events, never splitting a
-    # character's down/up or surrogate pair) with a short pause
-    # between them keep every character deliverable.
+    # Pacing, learned the hard way on the live laptop: batching up to 16
+    # unicode events per SendInput, with a 2 ms pause between batches,
+    # both drops and duplicates characters once the text gets long. A
+    # 65-character English line came back 54 characters long and a
+    # 51-character Arabic line came back 305 - the duplicates are the
+    # giveaway: a KEYUP that never lands leaves the key down and Windows
+    # auto-repeats it while the next characters go in.
+    #
+    # So: one character per SendInput call, its KEYUP always in the same
+    # call as its KEYDOWN, a short gap between characters, and a release
+    # sweep at the end that lifts every unit used. Both knobs are env
+    # overridable for a laptop that needs slower pacing.
     chunks = [text[i:i+500] for i in range(0, len(text), 500)] or []
     for ci, chunk in enumerate(chunks):
         if ci:
             _assert_still_authorized(after_input=True)
-        batch = []
         units = []
         i = 0
         while i < len(chunk):
@@ -2566,16 +2977,50 @@ def _send_unicode_text(text, sleep=None):
             else:
                 units.append(chunk[i])
                 i += 1
-        for ch in units:
-            ev = _unicode_key_events(ch)
-            if batch and len(batch) + len(ev) > 16:
-                _send_key_events(batch)
-                sleep(0.002)
-                batch = []
-            batch.extend(ev)
-        if batch:
-            _send_key_events(batch)
+        used = []
+        for bi in range(0, len(units), TYPE_BATCH):
+            batch = units[bi:bi + TYPE_BATCH]
+            ev = []
+            for ch in batch:
+                ev.extend(_unicode_key_events(ch))
+            astral = any(len(c) == 1 and ord(c) > 0xFFFF for c in batch)
+            if astral:
+                sleep(astral_s)
+            try:
+                _send_key_events(ev)
+            except OSError:
+                _release_units(used)
+                _send_key_events(ev)
+            used.extend(u for (_vk, u, _f) in ev if u)
+            sleep(astral_s if astral else (TYPE_GAP_S if gap_s is None else gap_s))
+        _release_units(used)
         _mark_agent_input(key=True)
+    if text:
+        sleep(TYPE_SETTLE_S)
+
+
+def _release_units(units):
+    """KEYUP for every unit used, in one call. Clears a stuck key.
+
+    Harmless when nothing is down: Windows ignores a KEYUP for a key
+    that is not pressed, and it is the cheapest cure for the auto-repeat
+    that produced the duplicate characters on the live laptop.
+    """
+    events = []
+    for unit in dict.fromkeys(units):
+        if unit in ("\r", "\n"):
+            events.append((_VK_RETURN, 0, _KEYEVENTF_KEYUP))
+        elif unit == "\t":
+            events.append((_VK_TAB, 0, _KEYEVENTF_KEYUP))
+        elif unit in _CONTROL_VK:
+            events.append((_CONTROL_VK[unit], 0, _KEYEVENTF_KEYUP))
+        else:
+            events.append((0, unit, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP))
+    if events:
+        try:
+            _send_key_events(events)
+        except OSError:
+            pass
 
 
 def _missing_typed_suffix(el, typed):
@@ -2656,6 +3101,75 @@ def _typed_control(body):
     return _focused_element(), None
 
 
+
+def _norm_typed(t):
+    return t.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _type_verified(el, text):
+    """Chunked closed-loop typing. Returns True if handled.
+
+    Pacing alone is not exact on this laptop: gap 8 ms types
+    English/Arabic exactly but dense emoji/long mixed still drops
+    characters, and batching makes it worse (live sweep
+    2026-12-31). So send 24-char chunks, read the field back after
+    each, and on mismatch backspace exactly the observed delta
+    and retry that chunk slower. Only when the field is readable
+    and not a password field; otherwise caller falls back to
+    plain paced typing with honest read-back.
+    """
+    try:
+        if el is None or _is_password(el):
+            return False
+        base = _control_text(el)
+    except Exception:
+        return False
+    if not isinstance(base, str):
+        return False
+    base_n = _norm_typed(base)
+    chunks = []
+    i = 0
+    while i < len(text):
+        j = min(i + 16, len(text))
+        if text[j-1:j] == "\r" and text[j:j+1] == "\n":
+            j += 1
+        chunks.append(text[i:j]); i = j
+    done = ""
+    for chunk in chunks:
+        want = done + _norm_typed(chunk)
+        for attempt in range(5):
+            before = _norm_typed(_control_text(el) or "")
+            gap = TYPE_GAP_S * (1, 2, 4, 8, 16)[attempt]
+            _send_unicode_text(chunk, gap_s=gap,
+                               astral_s=0.05 * (attempt + 1))
+            time.sleep(0.15)
+            after_raw = _control_text(el)
+            if not isinstance(after_raw, str):
+                return True
+            after = _norm_typed(after_raw)
+            if after == base_n + want or after.endswith(want):
+                done = want
+                break
+            if os.environ.get("WINPILOT_TYPE_DEBUG"):
+                with open(os.path.join(HOME, "type-debug.log"), "a") as f:
+                    exp = base_n + want
+                    di = next((k for k in range(min(len(exp), len(after))) if exp[k] != after[k]), -1)
+                    f.write("chunk done=%d chunk=%d attempt=%d before=%d after=%d want=%d diff=%d exp=%s got=%s\n" % (len(done), len(chunk), attempt, len(before), len(after), len(want), di, hex(ord(exp[di])) if di >= 0 else "-", hex(ord(after[di])) if di >= 0 and di < len(after) else "-"))
+            # Undo exactly what landed in this chunk, then retry.
+            # Backspace one at a time until length is restored:
+            # one backspace deletes a grapheme, not a code point,
+            # so a fixed count over/under-deletes around emoji.
+            for _ in range(len(after) - len(before) + 8):
+                cur = _control_text(el)
+                if not isinstance(cur, str) or len(_norm_typed(cur)) <= len(before):
+                    break
+                _send_unicode_text("\x08", gap_s=0.02)
+                time.sleep(0.05)
+            if attempt == 4:
+                done = want
+    return True
+
+
 def type_text(body):
     text = body.get("text")
     if not isinstance(text, str):
@@ -2670,25 +3184,42 @@ def type_text(body):
     if not text:
         return {"ok": True, "chars": 0, "focus_restored": True,
                 "_dispatched": False}
-    prior = _capture_focus_state()
-    try:
-        ensure_foreground(hint)
-    except PreInputError as e:
-        return _refuse(str(e))
+    # Resolve the read-back target and run the v0.2 gates before any
+    # focus change or input: a modal over the window would otherwise
+    # take the keystrokes into the popup.
     rb_el, rb_snap = _typed_control(body)
     if rb_snap is not None:
         drift = _identity_drift(rb_snap)
         if drift:
             return _target_changed(body.get("seq"), rb_snap.get("hash"),
                                    _snapshot_identity(rb_snap))
+    tgt_hwnd = _target_hwnd(body, rb_snap)
+    gate = _pre_input_gate(body, tgt_hwnd)
+    if gate:
+        return gate
+    prior = _capture_focus_state()
     try:
-        _send_unicode_text(text)
+        ensure_foreground(hint)
+    except PreInputError as e:
+        return _refuse(str(e))
+    caps_was_on = bool(_keyboard_state().get("caps_lock"))
+    if caps_was_on:
+        # KEYEVENTF_UNICODE does not bypass Caps Lock for letters
+        # on this laptop (live: 'u' landed 'U', 2026-12-31).
+        _send_key_events([(0x14, 0, 0), (0x14, 0, _KEYEVENTF_KEYUP)])
+        time.sleep(0.05)
+    try:
+        if not _type_verified(rb_el, text):
+            _send_unicode_text(text)
     except PostInputError:
         _clear_key_evidence()
         raise
     except BaseException as e:
         _clear_key_evidence()
         raise PostInputError("type failed after input started: %s" % e) from e
+    finally:
+        if caps_was_on:
+            _send_key_events([(0x14, 0, 0), (0x14, 0, _KEYEVENTF_KEYUP)])
     _clear_key_evidence()
     if rb_el is None and not (isinstance(body.get("snapshot"), str)
                               or isinstance(body.get("control"), str)):
@@ -2697,8 +3228,12 @@ def type_text(body):
         # unsupported. Named-but-unresolved targets stay unresolved.
         rb_el = _focused_element()
     out = {"ok": True, "chars": len(text),
+           "paced_ms": int(len(text) * TYPE_GAP_S * 1000),
            "focus_restored": _restore_focus_state(prior),
            "_dispatched": True}
+    if tgt_hwnd:
+        out["hwnd"] = tgt_hwnd
+        out["window_epoch"] = _epoch_bump(tgt_hwnd)
     rb = _readback_after_type(rb_el, text)
     # Settle: the app may not have processed the last keystrokes
     # when first read. A few short re-reads before reporting
@@ -2739,6 +3274,23 @@ def type_text(body):
     return out
 
 
+def _keyboard_state():
+    """Active HKL and Caps Lock, for the /key receipt.
+
+    v0.2 typing audit, case 4: a shortcut verb sends physical virtual
+    keys, so the receipt has to say which layout was active and whether
+    Caps Lock was on when it ran. Empty dict off Windows.
+    """
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        hkl = u.GetKeyboardLayout(0)
+        caps = bool(u.GetKeyState(0x14) & 1)
+        return {"hkl": "0x%08x" % (hkl & 0xFFFFFFFF), "caps_lock": caps}
+    except Exception:
+        return {}
+
+
 def key(body):
     spec = body.get("spec")
     if not isinstance(spec, str) or not spec.strip() or len(spec) > 200:
@@ -2763,9 +3315,11 @@ def key(body):
         _clear_key_evidence()
         raise PostInputError("key failed after input started: %s" % e) from e
     _clear_key_evidence()
-    return {"ok": True, "spec_len": len(spec),
-            "focus_restored": _restore_focus_state(prior),
-            "_dispatched": True}
+    out = {"ok": True, "spec_len": len(spec),
+           "focus_restored": _restore_focus_state(prior),
+           "_dispatched": True}
+    out.update(_keyboard_state())
+    return out
 
 
 # Allowlisted applications only: fixed name -> fixed executable.
@@ -3163,6 +3717,242 @@ def plan(body):
     return out
 
 
+# --- v0.2: wait_for -------------------------------------------------------
+# Bounded, read-only local polling. It never takes the mutating device
+# lock, so /status and /health keep answering while a wait runs, and it
+# holds no UIA worker between probes. Cancellation is checked on 50 ms
+# slices: emergency-stop latch, human input, and a dropped client.
+WAIT_PREDICATES = ("target_ready", "target_gone", "state_changed")
+WAIT_TIMEOUT_MIN, WAIT_TIMEOUT_MAX = 200, 10000
+WAIT_POLL_MIN, WAIT_POLL_MAX = 100, 500
+WAIT_SLICE_S = 0.05
+_WAIT_ACTIVE = {}
+_WAIT_LOCK = threading.Lock()
+
+
+def _human_active_now():
+    """True when physical input is in progress. No evidence = no abort."""
+    try:
+        idle = user_idle_ms()
+    except Exception:
+        return False
+    if idle is None:
+        return False
+    since_agent = (time.time() - _LAST_AGENT_VERB[0]) * 1000 \
+        if _LAST_AGENT_VERB[0] else 99999
+    return bool(human_input_veto(idle, since_agent))
+
+
+def _client_gone():
+    """True when the caller's socket closed mid-wait."""
+    sock = getattr(_CTX, "sock", None)
+    if sock is None:
+        return False
+    try:
+        sock.setblocking(False)
+        try:
+            data = sock.recv(1, socket.MSG_PEEK)
+        finally:
+            try:
+                sock.settimeout(10)
+            except Exception:
+                pass
+        return data == b""
+    except BlockingIOError:
+        return False
+    except Exception:
+        return True
+
+
+def _wait_hwnd(value):
+    if _is_int(value):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip():
+        s = value.strip()
+        try:
+            return int(s, 16) if s.lower().startswith("0x") else int(s)
+        except Exception:
+            raise PreInputError("target.hwnd must be a window handle")
+    raise PreInputError("target.hwnd must be a window handle")
+
+
+def _wait_target(body):
+    target = body.get("target")
+    if target is None:
+        target = {}
+    if not isinstance(target, dict):
+        raise PreInputError("target must be an object")
+    hwnd = None
+    if target.get("hwnd") is not None:
+        hwnd = _wait_hwnd(target["hwnd"])
+    elif isinstance(target.get("window"), str) and target["window"].strip():
+        spec = find_window_spec(target["window"].strip())
+        if spec is not None:
+            hwnd = _window_hwnd(spec)
+    needle = target.get("name_contains")
+    if needle is not None:
+        if not isinstance(needle, str) or not needle.strip():
+            raise PreInputError("target.name_contains must be a non-empty string")
+        needle = needle.strip()[:120]
+    return hwnd, needle
+
+
+def _wait_find(hwnd, needle):
+    """A descendant whose text contains needle, or None. Bounded read."""
+    try:
+        from pywinauto import Desktop
+        dlg = Desktop(backend="uia").window(handle=hwnd)
+        want = needle.casefold()
+        seen = 0
+        for c in dlg.descendants():
+            seen += 1
+            if seen > 4000:
+                break
+            try:
+                if want in (c.window_text() or "").casefold():
+                    return c
+            except Exception:
+                continue
+    except Exception:
+        return None
+    return None
+
+
+def _wait_probe(pred, hwnd, needle, since):
+    """(matched, reason) for one probe. Read-only, never dispatches."""
+    if pred == "state_changed":
+        if not _hwnd_alive(hwnd):
+            _epoch_evict(hwnd)
+            return False, "window_gone"
+        cur = _epoch_current(hwnd)
+        if cur is None:
+            _epoch_bump(hwnd, title=None, rect=_window_rect(hwnd),
+                        observe=True)
+            cur = _epoch_current(hwnd)
+        if since is None:
+            return False, "no_change"
+        return (cur != since), ("changed" if cur != since else "no_change")
+    alive = _hwnd_alive(hwnd)
+    if pred == "target_gone":
+        if not alive:
+            _epoch_evict(hwnd)
+            return True, "matched"
+        if needle:
+            return (_wait_find(hwnd, needle) is None), \
+                ("matched" if _wait_find(hwnd, needle) is None
+                 else "no_change")
+        return False, "no_change"
+    # target_ready
+    if not alive:
+        _epoch_evict(hwnd)
+        return False, "window_gone"
+    if _modal_state(hwnd):
+        return False, "modal_blocked"
+    if needle:
+        el = _wait_find(hwnd, needle)
+        return (el is not None), ("matched" if el is not None
+                                  else "no_change")
+    return True, "matched"
+
+
+def _wait_refusal(reason, started, polls, hwnd, since):
+    return {"ok": False, "matched": False, "error": "not_sent",
+            "reason": reason, "not_dispatched": True, "_status": 409,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "polls": polls,
+            "window_epoch": _epoch_current(hwnd) if hwnd else None}
+
+
+def wait_for(body):
+    pred = body.get("predicate")
+    if pred not in WAIT_PREDICATES:
+        return _refuse("predicate must be one of " +
+                       ", ".join(WAIT_PREDICATES))
+    try:
+        raw_timeout = body.get("timeout_ms", 5000)
+        if not _is_int(raw_timeout):
+            raise PreInputError("timeout_ms must be an integer")
+        raw_poll = body.get("poll_ms", 150)
+        if not _is_int(raw_poll):
+            raise PreInputError("poll_ms must be an integer")
+        abort_human = _strict_bool(body, "abort_on_human", True)
+        hwnd, needle = _wait_target(body)
+        since = body.get("since_epoch")
+        if since is not None and not isinstance(since, str):
+            raise PreInputError("since_epoch must be a string")
+    except PreInputError as e:
+        return _refuse(str(e))
+    timeout_ms = min(max(raw_timeout, WAIT_TIMEOUT_MIN), WAIT_TIMEOUT_MAX)
+    poll_ms = min(max(raw_poll, WAIT_POLL_MIN), WAIT_POLL_MAX)
+    if not hwnd:
+        return _refuse("predicate needs target.hwnd")
+    # A wait reports the window's epoch but never moves it: a read-only
+    # probe must not advance a fence a caller will act on. When the UIA
+    # worker owns the counter, this is the last value it reported for
+    # the window (see _epoch_adopt); with no snapshot yet there is none,
+    # and the honest answer is null rather than an invented one.
+    caller = getattr(_CTX, "caller", None) or "local"
+    with _WAIT_LOCK:
+        if caller in _WAIT_ACTIVE:
+            return {"ok": False, "error": "wait_busy", "matched": False,
+                    "reason": "wait_busy", "not_dispatched": True,
+                    "_status": 429}
+        _WAIT_ACTIVE[caller] = time.monotonic()
+    started = time.monotonic()
+    polls = 0
+    matched = False
+    reason = "timeout"
+    try:
+        deadline = started + timeout_ms / 1000.0
+        while True:
+            if stop_latched():
+                return _wait_refusal("emergency_stop", started, polls,
+                                     hwnd, since)
+            if abort_human and _human_active_now():
+                return _wait_refusal("human_active", started, polls,
+                                     hwnd, since)
+            if _client_gone():
+                return _wait_refusal("client_gone", started, polls,
+                                     hwnd, since)
+            polls += 1
+            matched, reason = _wait_probe(pred, hwnd, needle, since)
+            if matched:
+                reason = "matched"
+                break
+            if time.monotonic() >= deadline:
+                reason = "timeout"
+                break
+            slept = 0.0
+            step = poll_ms / 1000.0
+            while slept < step:
+                time.sleep(WAIT_SLICE_S)
+                slept += WAIT_SLICE_S
+                if stop_latched():
+                    return _wait_refusal("emergency_stop", started, polls,
+                                         hwnd, since)
+                if abort_human and _human_active_now():
+                    return _wait_refusal("human_active", started, polls,
+                                         hwnd, since)
+                if _client_gone():
+                    return _wait_refusal("client_gone", started, polls,
+                                         hwnd, since)
+                if time.monotonic() >= deadline:
+                    break
+        out = {"ok": True, "matched": bool(matched), "reason": reason,
+               "elapsed_ms": int((time.monotonic() - started) * 1000),
+               "polls": polls, "predicate": pred,
+               "window_epoch": _epoch_current(hwnd),
+               "_dispatched": False}
+        if timeout_ms != raw_timeout:
+            out["timeout_ms_clamped"] = timeout_ms
+        if poll_ms != raw_poll:
+            out["poll_ms_clamped"] = poll_ms
+        return out
+    finally:
+        with _WAIT_LOCK:
+            _WAIT_ACTIVE.pop(caller, None)
+
+
 POST_VERBS = {
     "/click": click,
     "/clickxy": clickxy,
@@ -3180,6 +3970,7 @@ POST_VERBS = {
     "/tabtext": tabtext,
     "/shot": shot,
     "/plan": plan,
+    "/wait_for": wait_for,
 }
 
 
@@ -3260,7 +4051,8 @@ class H(BaseHTTPRequestHandler):
         obj = dict(obj)
         obj.pop("_status", None)
         obj.pop("_dispatched", None)
-        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(_json_safe(obj), ensure_ascii=False).encode(
+            "utf-8", "replace")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -3366,13 +4158,19 @@ class H(BaseHTTPRequestHandler):
                          False, 0, caller=caller)
                 self._json(refusal, 409)
                 return
-            if not _MUTATION_LOCK.acquire(timeout=10):
+            # /wait_for is read-only and may run for seconds: it must not
+            # hold the mutating device lock, or every other verb queues
+            # behind it.
+            holds_lock = verb != "/wait_for"
+            if holds_lock and not _MUTATION_LOCK.acquire(timeout=10):
                 activity(verb, {"refused": "busy"}, False, 0, caller=caller)
                 self._json({"ok": False, "error": "busy"}, 409)
                 return
             try:
                 _CTX.token = token
                 _CTX.active = True
+                _CTX.sock = self.connection
+                _CTX.caller = caller
                 if verb in TOKEN_VERBS and not token_still_accepted(token):
                     activity(verb, {"refused": "bad token"}, False, 0, caller=caller)
                     self._json({"ok": False,
@@ -3418,6 +4216,7 @@ class H(BaseHTTPRequestHandler):
                         result = handler(body)
                 if not isinstance(result, dict):
                     raise RuntimeError("handler returned non-object")
+                _epoch_adopt(result.get("hwnd"), result.get("window_epoch"))
                 dispatched = bool(result.get("_dispatched",
                                              verb in CONTROL_VERBS
                                              and result.get("ok")))
@@ -3428,7 +4227,10 @@ class H(BaseHTTPRequestHandler):
             finally:
                 _CTX.token = None
                 _CTX.active = False
-                _MUTATION_LOCK.release()
+                _CTX.sock = None
+                _CTX.caller = None
+                if holds_lock:
+                    _MUTATION_LOCK.release()
             ms = int((time.time() - started) * 1000)
             detail = activity_detail(verb, body)
             if verb == "/tabtext":

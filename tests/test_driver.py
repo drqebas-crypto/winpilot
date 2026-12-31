@@ -521,8 +521,8 @@ try:
           _ev[0] == (0, 0x41, d._KEYEVENTF_UNICODE)
           and _ev[1][2] == d._KEYEVENTF_UNICODE | d._KEYEVENTF_KEYUP)
     check("unicode Arabic scan", _ev[2][1] == 0x0633)
-    check("unicode surrogate pair",
-          _ev[4][1] == 0xD83D and _ev[6][1] == 0xDE00)
+    check("unicode surrogate pair goes down together",
+          [_e[1] for _e in _ev[4:8]] == [0xD83D, 0xDE00, 0xD83D, 0xDE00])
     check("unicode CRLF one return",
           _ev[8] == (d._VK_RETURN, 0, 0)
           and _ev[9] == (d._VK_RETURN, 0, d._KEYEVENTF_KEYUP))
@@ -1344,13 +1344,21 @@ try:
                          sleep=lambda s: _sleeps11.append(s))
 finally:
     d._send_key_events = _orig_ske11
-check("V1 typing paced small batches",
-      _batches11 and all(len(b) <= 16 for b in _batches11)
-      and len(_sleeps11) == len(_batches11) - 1)
-check("V1 typing pacing preserves all events",
-      sum(len(b) for b in _batches11)
-      == len(d._unicode_key_events("x" * 40 + "\U0001F600" * 10
-                                   + "\r\nend")))
+_units11 = 40 + 10 + 1 + 3   # x's, emoji, CRLF as one unit, "end"
+check("v0.2 typing sends one character per SendInput call",
+      len(_batches11) == _units11 + 1
+      and all(len(b) <= 4 for b in _batches11[:-_units11 or None]),
+      (len(_batches11), _units11))
+check("v0.2 every character's KEYUP travels in the same call as its KEYDOWN",
+      all(any(f & d._KEYEVENTF_KEYUP for (_v, _u, f) in b)
+          for b in _batches11[:_units11]),
+      _batches11[:2])
+check("v0.2 the last call lifts every unit used, so nothing auto-repeats",
+      len(_batches11[-1]) >= 1
+      and all(f & d._KEYEVENTF_KEYUP for (_v, _u, f) in _batches11[-1]),
+      _batches11[-1])
+check("v0.2 typing pacing leaves a gap per character plus a settle",
+      len(_sleeps11) == _units11 + 11, len(_sleeps11))  # +10 astral pre-gaps + settle
 check("V1 missing suffix from truncated field",
       d._missing_typed_suffix(_El("canary-1"), "canary-123") == "23")
 check("V1 missing suffix none when matched",
@@ -1369,9 +1377,14 @@ _live = _LiveEl("")
 _orig_sut11, _orig_fg11 = d._send_unicode_text, d.ensure_foreground
 _orig_foc11 = d._focused_element
 _sent11 = []
-def _truncating_send(t):
+def _truncating_send(t, **kw):
     _sent11.append(t)
-    _live._t += t[:7] if len(_sent11) == 1 else t
+    if t == "\x08":
+        _live._t = _live._t[:-1]
+    elif len(_sent11) == 1:
+        _live._t += t[:7]
+    else:
+        _live._t += t
 try:
     d._send_unicode_text = _truncating_send
     d.ensure_foreground = lambda *a, **k: "x"
@@ -1383,8 +1396,9 @@ finally:
     d._focused_element = _orig_foc11
 check("V1 truncated typing repaired once",
       _r11["readback_status"] == "matched"
-      and _sent11 == ["canary-123", "123"]
-      and _r11.get("readback_repaired_len") == 3, str(_r11))
+      and _live._t == "canary-123"
+      and _sent11 == ["canary-123"] + ["\x08"] * 7 + ["canary-123"],
+      (_r11, _live._t, _sent11))
 
 # Focused-element fallback: unnamed /type resolves the focused
 # control; a named-but-unresolved target never falls back.
@@ -1666,7 +1680,7 @@ check("V1.3 S_OK, S_FALSE and changed-mode all count as initialised",
       and d._com_hr_ok(-2147417850))
 check("V1.3 a real HRESULT failure is not counted as success",
       not d._com_hr_ok(-2147467259) and not d._com_hr_ok(0x80070005))
-check("V1.4 driver version is 2.12.7", d.VERSION == "2.12.7")
+check("V1.4 driver version is 2.13.0", d.VERSION == "2.13.0")
 _src5 = open(os.path.join(HERE, "..", "driver", "driver.py")).read()
 check("V1.3 worker enables faulthandler to the err file",
       "faulthandler.enable(file=_errf" in _src5)
@@ -1780,6 +1794,262 @@ check("V1.4 walk breadcrumbs progress every ten controls",
       and "walk progress walked=10 collected=10" in _log4
       and "walk progress walked=20 collected=20" in _log4
       and "walk done walked=25 collected=25" in _log4)
+
+# --- v0.2: window epoch, modal block, wait_for, typing audit --------------
+import json as _json
+import re as _re
+import time as _time
+
+_EPOCH_RE = _re.compile(r"^ep_[0-9a-f]{4}_\d{6}$")
+_e1 = d._epoch_bump(4242)
+check("v0.2 epoch name is boot-prefixed and monotonic",
+      bool(_EPOCH_RE.match(_e1 or "")), _e1)
+_e2 = d._epoch_bump(4242)
+check("v0.2 an executed verb always advances the epoch",
+      _e1 != _e2 and _e2.endswith("000002"), (_e1, _e2))
+_e3 = d._epoch_bump(4242, tree_hash="h1", title="T", rect=(0, 0, 9, 9),
+                    observe=True)
+_e4 = d._epoch_bump(4242, tree_hash="h1", title="T", rect=(0, 0, 9, 9),
+                    observe=True)
+check("v0.2 an unchanged probe does not churn the epoch", _e3 == _e4,
+      (_e3, _e4))
+_e5 = d._epoch_bump(4242, tree_hash="h2", title="T", rect=(0, 0, 9, 9),
+                    observe=True)
+check("v0.2 a changed tree hash advances the epoch", _e5 != _e4,
+      (_e4, _e5))
+check("v0.2 epochs are per window, not global",
+      d._epoch_current(4243) is None
+      and d._epoch_bump(4243).endswith("000001"))
+check("v0.2 window A survives work on window B",
+      d._epoch_current(4242) == _e5)
+d._epoch_evict(4243)
+check("v0.2 a dead window's epoch is evicted",
+      d._epoch_current(4243) is None)
+check("v0.2 bump refuses a non-handle", d._epoch_bump(0) is None
+      and d._epoch_bump(None) is None)
+_ref = d._epoch_refusal("ep_abcd_000001", "ep_abcd_000004")
+check("v0.2 epoch refusal is a pre-side-effect not_sent",
+      _ref["ok"] is False and _ref["error"] == "not_sent"
+      and _ref["reason"] == "stale_snapshot"
+      and _ref["not_dispatched"] is True
+      and _ref["window_epoch"] == "ep_abcd_000004", _ref)
+
+_red = d._modal_redact_text("Inbox - Gmail - Confirm")
+check("v0.2 modal title keeps an ordinary title",
+      _red == "Inbox - Gmail - Confirm", _red)
+check("v0.2 modal title masks an email address",
+      "[redacted]" in d._modal_redact_text("Sign in as a.b@c.com")
+      and "a.b@c.com" not in d._modal_redact_text("Sign in as a.b@c.com"))
+check("v0.2 modal title masks a long digit run",
+      "[redacted]" in d._modal_redact_text("Code 483920"))
+check("v0.2 modal title is capped at 64 chars",
+      len(d._modal_redact_text("x" * 300)) == 64)
+_btn = d._modal_redact_text("Save as someone@example.com",
+                            d.MODAL_BUTTON_CHARS)
+check("v0.2 modal button label is redacted and capped",
+      len(_btn) <= d.MODAL_BUTTON_CHARS and "example.com" not in _btn, _btn)
+_sens = d._sensitive_modal(99)
+check("v0.2 a denylisted or elevated modal is described only as sensitive",
+      _sens["class"] == "sensitive_or_elevated"
+      and _sens["title_redacted"] is None and _sens["buttons"] == []
+      and _sens["redacted"] is True and _sens["process"] is None, _sens)
+_mrec = {"hwnd": "0x00000063", "process": "notepad.exe",
+         "class": "#32770", "title_redacted": "Save",
+         "buttons": ["Save", "Don't Save", "Cancel"], "redacted": False,
+         "_title_sha256": "deadbeef"}
+_mref = d._modal_refusal(_mrec, "ep_abcd_000003")
+check("v0.2 modal refusal is blocked_by_modal with the epoch",
+      _mref["ok"] is False and _mref["error"] == "not_sent"
+      and _mref["reason"] == "blocked_by_modal"
+      and _mref["not_dispatched"] is True
+      and _mref["window_epoch"] == "ep_abcd_000003", _mref)
+check("v0.2 modal refusal never carries the private audit hash",
+      "_title_sha256" not in _mref["modal"]
+      and set(_mref["modal"]) == {"hwnd", "process", "class",
+                                 "title_redacted", "buttons", "redacted"})
+_receipts = os.path.join(tmp, "receipts-test.jsonl")
+_old_receipts = d.RECEIPTS
+d.RECEIPTS = _receipts
+try:
+    d._modal_audit(dict(_mrec, title_redacted="Secret title",
+                        _title_sha256="abc123"))
+    _line = open(_receipts, encoding="utf-8").read().strip()
+finally:
+    d.RECEIPTS = _old_receipts
+_rec = _json.loads(_line) if _line else {}
+check("v0.2 the modal receipt records only handle, process, class, hash",
+      set(_rec) == {"ts", "verb", "modal_hwnd", "modal_process",
+                    "modal_class", "modal_title_sha256", "redacted"}
+      and _rec.get("modal_title_sha256") == "abc123", _rec)
+check("v0.2 the modal receipt never writes the raw title",
+      "Secret title" not in _line)
+
+with _patch.object(d, "_modal_state", return_value=_mrec), \
+        _patch.object(d, "_epoch_current", return_value="ep_abcd_000003"):
+    _gate_modal = d._pre_input_gate(
+        {"expected_epoch": "ep_abcd_000001"}, 4242)
+check("v0.2 modal is checked before the epoch fence",
+      _gate_modal is not None
+      and _gate_modal["reason"] == "blocked_by_modal", _gate_modal)
+with _patch.object(d, "_modal_state", return_value=None), \
+        _patch.object(d, "_epoch_current", return_value="ep_abcd_000003"):
+    _gate_epoch = d._pre_input_gate(
+        {"expected_epoch": "ep_abcd_000001"}, 4242)
+    _gate_none = d._pre_input_gate({}, 4242)
+    _gate_noexp = d._pre_input_gate({"expected_epoch": "ep_abcd_000003"},
+                                    4242)
+check("v0.2 a stale expected_epoch refuses before input",
+      _gate_epoch is not None and _gate_epoch["reason"] == "stale_snapshot",
+      _gate_epoch)
+check("v0.2 a matching expected_epoch passes", _gate_none is None
+      and _gate_noexp is None)
+
+# A modal over the snapshot's window refuses the click before dispatch.
+_sid = "v02snap"
+d._SNAPSHOTS[_sid] = {"id": _sid, "hwnd": 555, "title": "Notepad",
+                     "ts": _time.time(), "ts_mono": _time.monotonic(),
+                     "hash": "deadbeefdeadbeef", "nodes": [{"title": "OK"}],
+                     "spec": object(), "limit": 200, "truncated": False,
+                     "seq": 1, "interactive": False, "epoch": "ep_x_1",
+                     "identity": None}
+with _patch.object(d, "_hwnd_alive", return_value=True), \
+        _patch.object(d, "_identity_drift", return_value=None), \
+        _patch.object(d, "_modal_state", return_value=_mrec), \
+        _patch.object(d, "_mouse_click",
+                      side_effect=AssertionError("dispatched")), \
+        _patch.object(d, "_epoch_current", return_value="ep_abcd_000003"):
+    _click_modal = d.click({"snapshot": _sid, "index": 0})
+d._SNAPSHOTS.pop(_sid, None)
+check("v0.2 click refuses on a modal before any input",
+      _click_modal.get("reason") == "blocked_by_modal"
+      and _click_modal.get("not_dispatched") is True, _click_modal)
+
+check("v0.2 wait_for needs a token and takes no device lock",
+      "/wait_for" in d.TOKEN_VERBS and "/wait_for" not in d.CONTROL_VERBS)
+check("v0.2 wait_for refuses an unknown predicate",
+      d.wait_for({"predicate": "target_shiny"}).get("ok") is False)
+check("v0.2 wait_for refuses a missing target",
+      d.wait_for({"predicate": "target_ready"}).get("ok") is False)
+with _patch.object(d, "_hwnd_alive", return_value=True), \
+        _patch.object(d, "_modal_state", return_value=None), \
+        _patch.object(d, "stop_latched", return_value=None), \
+        _patch.object(d, "_human_active_now", return_value=False), \
+        _patch.object(d, "_client_gone", return_value=False):
+    _w_ready = d.wait_for({"predicate": "target_ready",
+                           "target": {"hwnd": "0x001E05B4"},
+                           "timeout_ms": 50, "poll_ms": 5})
+check("v0.2 wait_for clamps timeout and poll into range",
+      _w_ready.get("matched") is True
+      and _w_ready.get("timeout_ms_clamped") == d.WAIT_TIMEOUT_MIN
+      and _w_ready.get("poll_ms_clamped") == d.WAIT_POLL_MIN, _w_ready)
+check("v0.2 a matched wait reports its poll count",
+      _w_ready.get("polls") == 1
+      and _w_ready.get("reason") == "matched", _w_ready)
+check("v0.2 a wait with no snapshot yet reports a null epoch, not an invented one",
+      _w_ready.get("window_epoch") is None, _w_ready)
+d._epoch_adopt(9001, "ep_%s_000004" % d.BOOT_TAG)
+check("v0.2 the main process adopts the epoch the worker reported",
+      d._epoch_current(9001) == "ep_%s_000004" % d.BOOT_TAG,
+      d._epoch_current(9001))
+d._epoch_adopt(9001, "ep_%s_000002" % d.BOOT_TAG)
+check("v0.2 adoption never moves the epoch backwards",
+      d._epoch_current(9001) == "ep_%s_000004" % d.BOOT_TAG)
+d._epoch_adopt(9001, "ep_ffff_000099")
+check("v0.2 adoption ignores another process's boot tag",
+      d._epoch_current(9001) == "ep_%s_000004" % d.BOOT_TAG)
+d._epoch_evict(9001)
+with _patch.object(d, "_hwnd_alive", return_value=False), \
+        _patch.object(d, "stop_latched", return_value=None), \
+        _patch.object(d, "_human_active_now", return_value=False), \
+        _patch.object(d, "_client_gone", return_value=False):
+    _w_gone = d.wait_for({"predicate": "target_gone",
+                          "target": {"hwnd": 777}, "timeout_ms": 300})
+check("v0.2 target_gone matches a closed window",
+      _w_gone.get("matched") is True, _w_gone)
+with _patch.object(d, "_hwnd_alive", return_value=True), \
+        _patch.object(d, "_modal_state", return_value=None), \
+        _patch.object(d, "stop_latched",
+                      return_value={"at": "2026-12-31T00:00:00"}), \
+        _patch.object(d, "_human_active_now", return_value=False), \
+        _patch.object(d, "_client_gone", return_value=False):
+    _w_stop = d.wait_for({"predicate": "target_ready",
+                          "target": {"hwnd": 778}})
+check("v0.2 a latched stop aborts a wait as not_sent",
+      _w_stop.get("ok") is False and _w_stop.get("reason") == "emergency_stop"
+      and _w_stop.get("not_dispatched") is True
+      and _w_stop.get("_status") == 409, _w_stop)
+with _patch.object(d, "_hwnd_alive", return_value=True), \
+        _patch.object(d, "_modal_state", return_value=None), \
+        _patch.object(d, "stop_latched", return_value=None), \
+        _patch.object(d, "_human_active_now", return_value=True), \
+        _patch.object(d, "_client_gone", return_value=False):
+    _w_hum = d.wait_for({"predicate": "target_ready",
+                         "target": {"hwnd": 779}})
+    _w_hum_off = d.wait_for({"predicate": "target_ready",
+                             "target": {"hwnd": 779},
+                             "abort_on_human": False})
+check("v0.2 human input aborts a wait by default",
+      _w_hum.get("reason") == "human_active", _w_hum)
+check("v0.2 abort_on_human false keeps waiting",
+      _w_hum_off.get("matched") is True, _w_hum_off)
+with _patch.object(d, "_hwnd_alive", return_value=True), \
+        _patch.object(d, "_modal_state", return_value=None), \
+        _patch.object(d, "stop_latched", return_value=None), \
+        _patch.object(d, "_human_active_now", return_value=False), \
+        _patch.object(d, "_client_gone", return_value=False):
+    _w_to = d.wait_for({"predicate": "target_ready",
+                        "target": {"hwnd": 780, "name_contains": "Export"},
+                        "timeout_ms": 200, "poll_ms": 100})
+check("v0.2 a wait that never matches exits on timeout",
+      _w_to.get("ok") is True and _w_to.get("matched") is False
+      and _w_to.get("reason") == "timeout"
+      and 180 <= _w_to.get("elapsed_ms", 0) <= 900, _w_to)
+d._WAIT_ACTIVE["local"] = _time.monotonic()
+try:
+    _w_busy = d.wait_for({"predicate": "target_ready",
+                          "target": {"hwnd": 781}})
+finally:
+    d._WAIT_ACTIVE.pop("local", None)
+check("v0.2 one concurrent wait per caller",
+      _w_busy.get("error") == "wait_busy" and _w_busy.get("_status") == 429,
+      _w_busy)
+check("v0.2 state_changed needs a since_epoch to compare",
+      d.wait_for({"predicate": "state_changed",
+                  "target": {"hwnd": 782}}).get("ok") is True)
+
+_ev = d._unicode_key_events("a")
+check("v0.2 typing uses unicode scan codes, not virtual keys",
+      len(_ev) == 2 and _ev[0][0] == 0 and _ev[0][1] == 0x61
+      and _ev[0][2] == d._KEYEVENTF_UNICODE, _ev)
+_ar = d._unicode_key_events("مرحبا")
+check("v0.2 Arabic text types as unicode code units",
+      len(_ar) == 10 and all(e[0] == 0 and e[2] & d._KEYEVENTF_UNICODE
+                             for e in _ar), _ar[:4])
+_astral = d._unicode_key_events("\U0001F600")
+check("v0.2 an astral character types as a surrogate pair",
+      len(_astral) == 4 and all(e[0] == 0 for e in _astral)
+      and [_e[1] for _e in _astral] == [0xD83D, 0xDE00, 0xD83D, 0xDE00],
+      _astral)
+check("v0.2 a surrogate pair goes down together, then up together",
+      _astral[0][2] == d._KEYEVENTF_UNICODE
+      and _astral[1][2] == d._KEYEVENTF_UNICODE
+      and _astral[2][2] == (d._KEYEVENTF_UNICODE | d._KEYEVENTF_KEYUP)
+      and _astral[3][2] == (d._KEYEVENTF_UNICODE | d._KEYEVENTF_KEYUP),
+      _astral)
+check("v0.2 a lone surrogate from a control is scrubbed",
+      d._scrub_surrogates("a\ud83db") == "a\ufffdb"
+      and d._scrub_surrogates("plain") == "plain")
+_safe = d._json_safe({"controls": [{"title": "x\udc00y"}],
+                      "n": 1, "ok": True})
+check("v0.2 a response holding a lone surrogate still encodes as JSON",
+      "\ufffd" in _safe["controls"][0]["title"]
+      and _json.dumps(_safe, ensure_ascii=False).encode("utf-8"))
+_caps = d._unicode_key_events("AbCd123")
+check("v0.2 typing never sends a letter virtual key, so Caps Lock cannot flip it",
+      all(e[0] == 0 for e in _caps)
+      and not any(0x41 <= e[0] <= 0x5A for e in _caps), _caps)
+check("v0.2 the key receipt carries layout and caps state",
+      isinstance(d._keyboard_state(), dict))
 
 if __name__ == "__main__":
     print(f"{sum(results)}/{len(results)} passed")

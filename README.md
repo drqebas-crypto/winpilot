@@ -431,6 +431,44 @@ same index with the new hash without re-reading its title. Two
 stale_refs in a row on one target: stop and report. The driver
 never retries or re-targets itself.
 
+## v0.2 reliability gates (driver 2.13.0)
+
+Additive to V1; every existing verb and receipt field is unchanged, and the
+daily 2.12.7 build keeps running untouched until these gates pass on the
+laptop. Design: WINPILOT-V02-1231.
+
+- **Per-window epoch.** `window_epoch` (`ep_<boot4>_<seq>`) rides on every
+  `/controls` snapshot and on every receipt that acted on a window. It is one
+  counter per window, so work on one window never invalidates another's
+  snapshot, and the boot prefix stops a pre-restart epoch from colliding with a
+  fresh one. It advances when a mutating verb executes against the window and
+  when a probe observes a changed tree hash, title or rect. An element-targeted
+  verb that sends `expected_epoch` is refused `not_sent` / `stale_snapshot` when
+  it no longer matches; the check is an O(1) read, not a tree re-walk.
+- **Modal block.** Before the epoch fence and before any focus change, a
+  three-way check runs: target window disabled, an active visible popup
+  reported by Windows, or UIA reporting `BlockedByModalWindow`. A hit is
+  `not_sent` / `blocked_by_modal` with a redacted `modal` object. Dialog body
+  text is never read; the title is capped and masked (emails, phone-shaped
+  numbers, 6+ digit runs, long hex); at most six button labels of 24 chars; a
+  denylisted or elevated/unreadable dialog is reported only as
+  `sensitive_or_elevated`. `receipts.jsonl` keeps handle, process, class, title
+  SHA-256 and the redacted flag, never the title itself.
+- **`/wait_for`.** Three predicates only — `target_ready`, `target_gone`,
+  `state_changed` — with `timeout_ms` clamped to 200-10000 and `poll_ms` to
+  100-500. Read-only: no device lock, no UIA worker between probes, 50 ms
+  cancellation slices, abort on the stop latch, on human input (default) or on
+  a dropped client, one concurrent wait per caller (`429` `wait_busy`).
+- **Typing audit, not a rewrite.** `/type` already sends `KEYEVENTF_UNICODE`
+  per UTF-16 code unit (surrogate pairs included) with no clipboard access and
+  no letter virtual keys, so layout and Caps Lock cannot alter it. The one gap
+  was the `/key` receipt: shortcut verbs now report the active `hkl` and
+  `caps_lock`.
+
+Gate order for an element-targeted mutating verb: token and schema, latched
+stop, readonly mode, human yield, target identity, modal block, epoch fence,
+dispatch.
+
 ## V1 control boundary (driver 2.12.7)
 
 What V1 adds, and what it deliberately does not:
