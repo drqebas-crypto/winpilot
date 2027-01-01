@@ -1013,8 +1013,231 @@ check("V1 caller context clears after a request",
 check("V1 the outcome path clears the caller context",
       '_set_caller("")' in open(BRIDGE).read().split("def done(")[1][:800])
 
+
+# --- Phase 2 A: win_delta on the bridge ---
+check("P2 win_delta accepts window and since_epoch",
+      b.validate("win_delta", {"window": "Notepad",
+                               "since_epoch": "ep_abcd_000001"}) is None)
+check("P2 win_delta needs a window",
+      b.validate("win_delta", {"since_epoch": "ep_abcd_000001"})
+      == "missing argument: window")
+check("P2 win_delta refuses an empty since_epoch",
+      b.validate("win_delta", {"window": "Notepad", "since_epoch": ""})
+      is not None)
+check("P2 win_delta refuses an unknown argument",
+      b.validate("win_delta", {"window": "Notepad", "delta": True})
+      is not None)
+_route_p2, _payload_p2 = b.build_payload(
+    "win_delta", {"window": "Notepad", "since_epoch": "ep_abcd_000001",
+                  "max_nodes": 50})
+check("P2 win_delta routes to /delta with limit and since_epoch",
+      _route_p2 == "/delta" and _payload_p2 == {
+          "window": "Notepad", "limit": 50,
+          "since_epoch": "ep_abcd_000001"}, (_route_p2, _payload_p2))
+
+_delta_ok_p2 = {"ok": True, "delta": True, "full_required": False,
+                "snapshot": "s1", "hwnd": 5, "window": "Notepad",
+                "tree_hash": "abc", "window_epoch": "ep_abcd_000002",
+                "boot_id": "b1", "count": 3, "since_epoch": "ep_abcd_000001",
+                "tree_sha256": "a" * 64,
+                "order": ["n0", "n1", "n2"],
+                "added": [{"nid": "n2", "index": 2,
+                           "fields": {"title": "OK", "control_type": "Button",
+                                      "class": "Button", "enabled": True,
+                                      "offscreen": False, "rect": [0, 0, 1, 1],
+                                      "parent_id": None, "children": []}}],
+                "removed": [], "changed": [], "delta_count": 1}
+check("P2 a delta receipt is accepted",
+      b.receipt_ok("win_delta", {"window": "Notepad",
+                                 "since_epoch": "ep_abcd_000001"},
+                   _delta_ok_p2) is True)
+_bad_p2 = dict(_delta_ok_p2, delta_count=5)
+check("P2 a delta receipt for a different epoch than asked is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad",
+                                 "since_epoch": "ep_other_000001"},
+                   _delta_ok_p2) is False)
+check("P2 a removed row with any key beyond the id is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_delta_ok_p2, added=[], delta_count=1,
+                        removed=[{"nid": "n0", "title": "x"}])) is False)
+check("P2 an added row carrying an unknown field is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_delta_ok_p2, added=[{
+                       "nid": "n2", "index": 2,
+                       "fields": dict(_delta_ok_p2["added"][0]["fields"],
+                                      secret=1)}]))
+      is False)
+check("P2 a changed row whose index contradicts the order is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_delta_ok_p2, added=[], delta_count=1,
+                        changed=[{"nid": "n0", "index": 2,
+                                  "set": {}, "unset": []}])) is False)
+_good_add = dict(_delta_ok_p2["added"][0])
+check("P2 a delta receipt with the same added node twice is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_delta_ok_p2, added=[_good_add, dict(_good_add)],
+                        delta_count=2)) is False)
+check("P2 a delta receipt with one node both added and changed is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_delta_ok_p2,
+                        changed=[{"nid": "n2", "index": 2, "set": {},
+                                  "unset": []}], delta_count=2)) is False)
+check("P2 a delta receipt whose unset holds a non-string is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_delta_ok_p2, added=[], delta_count=1,
+                        changed=[{"nid": "n0", "index": 0, "set": {},
+                                  "unset": [3]}])) is False)
+check("P2 a delta receipt with a wrong count is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"}, _bad_p2) is False)
+_delta_patch_p2 = dict(
+    _delta_ok_p2, added=[], delta_count=1,
+    changed=[{"nid": "n0", "index": 0,
+              "set": {"enabled": False}, "unset": []}])
+check("P2 a delta receipt with a repeated node in the order is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_delta_ok_p2, order=["n0", "n0", "n2"])) is False)
+check("P2 a delta receipt with a non-hex tree hash is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_delta_ok_p2, tree_sha256="z" * 64)) is False)
+check("P2 a delta receipt whose added node is absent from the order is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_delta_ok_p2,
+                        added=[{"nid": "n9", "index": 2, "fields": dict(
+                            _delta_ok_p2["added"][0]["fields"])}],
+                        order=["n0", "n1", "n2"])) is False)
+check("P2 a delta receipt without the walk order is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   {k: v for k, v in _delta_ok_p2.items()
+                    if k != "order"}) is False)
+check("P2 a patch-only change receipt is accepted",
+      b.receipt_ok("win_delta", {"window": "Notepad"}, _delta_patch_p2)
+      is True)
+_delta_oldval_p2 = dict(
+    _delta_patch_p2, changed=[{"nid": "n0", "index": 0,
+                               "set": {"enabled": False}, "unset": [],
+                               "old_value": True}])
+check("P2 a change receipt carrying a previous value is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"}, _delta_oldval_p2)
+      is False)
+_delta_nohash_p2 = dict(_delta_ok_p2)
+_delta_nohash_p2.pop("tree_sha256")
+check("P2 a delta receipt without the tree hash is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"}, _delta_nohash_p2)
+      is False)
+_full_p2 = {"ok": True, "delta": False, "full_required": True,
+            "full_reason": "delta_too_large", "snapshot": "s2", "hwnd": 5,
+            "window": "Notepad", "tree_hash": "abc",
+            "window_epoch": "ep_abcd_000003", "boot_id": "b1",
+            "count": 1, "since_epoch": "ep_abcd_000001",
+            "tree_sha256": "b" * 64,
+            "controls": [{"index": 0, "title": "OK", "control_type": "Button",
+                          "class": "Button", "enabled": True,
+                          "offscreen": False, "rect": [0, 0, 1, 1],
+                          "nid": "r:abc", "parent_id": None,
+                          "children": []}]}
+check("P2 a full receipt with a dangling child reference is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_full_p2, count=1, controls=[
+                       {"nid": "r:1", "parent_id": None,
+                        "children": ["r:missing"]}])) is False)
+check("P2 a full receipt with an empty parent id is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_full_p2, count=1, controls=[
+                       {"nid": "r:1", "parent_id": "", "children": []}]))
+      is False)
+check("P2 a full receipt whose control ids repeat is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_full_p2, count=2, controls=[
+                       {"nid": "r:1", "parent_id": None, "children": []},
+                       {"nid": "r:1", "parent_id": None, "children": []}]))
+      is False)
+check("P2 a full receipt for a different epoch than asked is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad",
+                                 "since_epoch": "ep_other_000001"},
+                   _full_p2) is False)
+check("P2 a full receipt whose controls carry no node identity is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_full_p2, controls=[{"index": 0, "title": "OK",
+                                             "control_type": "Button",
+                                             "class": "Button",
+                                             "enabled": True,
+                                             "offscreen": False,
+                                             "rect": [0, 0, 1, 1]}]))
+      is False)
+check("P2 a removed row carrying previous values is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"},
+                   dict(_delta_ok_p2, removed=[{"nid": "n0",
+                                                "fields": {"title": "x"}}],
+                        delta_count=1)) is False)
+check("P2 win_delta refuses an argument the driver would ignore",
+      b.validate("win_delta", {"window": "Notepad",
+                               "interactive_only": True}) is not None)
+check("P2 a forced full receipt with its whole tree is accepted",
+      b.receipt_ok("win_delta", {"window": "Notepad"}, _full_p2) is True)
+_noreason_p2 = dict(_full_p2)
+_noreason_p2.pop("full_reason")
+check("P2 a forced full without a reason is refused",
+      b.receipt_ok("win_delta", {"window": "Notepad"}, _noreason_p2) is False)
+
+
 _ok_all = [r[1] if isinstance(r, tuple) else bool(r) for r in results]
 failed = [r for r, ok in zip(results, _ok_all) if not ok]
+# --- Phase 2 B: win_capture on the bridge, its own scope -----------------
+import base64 as _b64c
+# Not a decodable PNG, deliberately: the bridge hashes and length-checks
+# the bytes and never decodes them, so the receipt contract is what this
+# exercises. The driver tests cover real PNG bytes.
+_png_c = b"\x89PNG\r\n\x1a\n" + b"0" * 40
+_cap_ok = {"ok": True, "format": "png", "width": 120, "height": 80,
+           "bytes": len(_png_c),
+           "sha256": __import__("hashlib").sha256(_png_c).hexdigest(),
+           "data_b64": _b64c.b64encode(_png_c).decode("ascii"),
+           "mask_count": 0, "mask_scan": "worker",
+           "process_class": "notepad.exe", "window_epoch": "ep_a_000001",
+           "capture_px": [120, 80], "scale_factor": 1.0,
+           "window_rect": [0, 0, 120, 80]}
+check("P2 win_capture needs a window and validates its args",
+      b.validate("win_capture", {"window": "Notepad"}) is None
+      and b.validate("win_capture", {}) == "missing argument: window"
+      and b.validate("win_capture", {"window": "N",
+                                     "crop": [1, 2, 3]}) is not None)
+check("P2 win_capture lives behind its own screen:capture scope",
+      b.TOOLS["win_capture"]["scope"] == "screen:capture"
+      and "win_capture" not in b.READ_TOOLS
+      and "win_capture" not in b.CONTROL_TOOLS)
+_route_c, _payload_c = b.build_payload(
+    "win_capture", {"window": "Notepad", "expected_epoch": "ep_a_000001"})
+check("P2 win_capture routes to /capture with the epoch",
+      _route_c == "/capture"
+      and _payload_c == {"window": "Notepad",
+                         "expected_epoch": "ep_a_000001"},
+      (_route_c, _payload_c))
+check("P2 an inline capture receipt is accepted",
+      b.receipt_ok("win_capture", {"window": "Notepad"}, _cap_ok) is True)
+check("P2 a capture receipt whose hash does not match its bytes is refused",
+      b.receipt_ok("win_capture", {"window": "Notepad"},
+                   dict(_cap_ok, sha256="a" * 64)) is False)
+check("P2 a capture receipt with no mask_scan, or an unknown key, is refused",
+      b.receipt_ok("win_capture", {"window": "Notepad"},
+                   {k: v for k, v in _cap_ok.items()
+                    if k != "mask_scan"}) is False
+      and b.receipt_ok("win_capture", {"window": "Notepad"},
+                       dict(_cap_ok, mask_scan="maybe")) is False
+      and b.receipt_ok("win_capture", {"window": "Notepad"},
+                       dict(_cap_ok, image_url="http://x/y.png")) is False)
+check("P2 a capture receipt whose capture_px disagrees is refused",
+      b.receipt_ok("win_capture", {"window": "Notepad"},
+                   dict(_cap_ok, capture_px=[640, 480])) is False)
+check("P2 a capture receipt carrying a file path is refused",
+      b.receipt_ok("win_capture", {"window": "Notepad"},
+                   dict(_cap_ok, path="/tmp/x.png")) is False)
+check("P2 a zero-byte capture receipt is refused",
+      b.receipt_ok("win_capture", {"window": "Notepad"},
+                   dict(_cap_ok, bytes=0)) is False)
+check("P2 a capture receipt over the wire cap is refused",
+      b.receipt_ok("win_capture", {"window": "Notepad"},
+                   dict(_cap_ok, data_b64="A" * (2_000_001))) is False)
+
 if __name__ == "__main__":
     print(f"{len(results) - len(failed)}/{len(results)} passed")
     sys.exit(1 if failed else 0)

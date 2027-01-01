@@ -20,7 +20,7 @@ after a dispatch that may have executed, the outcome is reported
 unknown/audit_error, never not_sent. Audit writes never happen
 while holding the device lock or the rate lock.
 """
-import hashlib, http.client, ipaddress, json, math, os, re, socket
+import base64, hashlib, http.client, ipaddress, json, math, os, re, socket
 import stat, struct, threading, time, uuid
 
 CONFIG_PATH = os.environ.get("WINPILOT_BRIDGE_CONFIG", "bridge-config.json")
@@ -157,13 +157,30 @@ _client_sem = threading.BoundedSemaphore(MAX_CLIENT_THREADS)
 TOOLS = {
     "win_status":    {"scope": "win:read",    "route": "/health",   "method": "GET", "props": {}},
     "win_tree":      {"scope": "win:read",    "route": "/controls", "props": {"window": str, "max_nodes": int, "format": str, "interactive_only": bool, "coords": bool}, "required": ["window"]},
+    "win_delta":     {"scope": "win:read",    "route": "/delta",    "props": {"window": str, "max_nodes": int, "since_epoch": str}, "required": ["window"]},
     "win_screenshot":{"scope": "win:read",    "route": "/shot",     "props": {"scope": str, "window": str, "region": list}, "required": ["scope"]},
+    "win_capture":   {"scope": "screen:capture", "route": "/capture", "props": {"window": str, "expected_epoch": str, "crop": list}, "required": ["window"]},
     "win_tabtext":   {"scope": "win:read",    "route": "/tabtext",  "props": {"window": str, "max_chars": int}, "required": ["window"]},
     "win_click":     {"scope": "win:control", "route": "/click",    "props": {"window": str, "node_id": int, "x": int, "y": int, "button": str}},
     "win_type":      {"scope": "win:control", "route": "/type",     "props": {"text": str, "window": str, "control": str, "press_enter": bool}, "required": ["text"]},
     "win_key":       {"scope": "win:control", "route": "/key",      "props": {"keys": list, "window": str}, "required": ["keys"]},
     "win_scroll":    {"scope": "win:control", "route": "/scroll",   "props": {"direction": str, "amount": int, "x": int, "y": int, "window": str}, "required": ["direction", "x", "y"]},
 }
+# Fields a delta may carry. Mirrors the driver's redacted node fields.
+DELTA_FIELDS = ("title", "control_type", "class", "enabled", "offscreen",
+                "rect")
+ALWAYS_PRESENT = DELTA_FIELDS + ("parent_id", "children")
+# Capture transport limits, mirrored from the driver so a receipt is
+# checked against the same numbers the driver enforces.
+CAPTURE_RECEIPT_KEYS = {
+    "ok", "format", "width", "height", "bytes", "sha256", "data_b64",
+    "mask_count", "mask_scan", "process_class", "window_epoch",
+    "capture_px", "scale_factor", "window_rect", "_dispatched", "_status",
+}
+CAPTURE_RAW_MAX_BYTES = 1_500_000
+CAPTURE_WIRE_MAX_BYTES = 2_000_000
+CAPTURE_HARD_MAX_DIM = 1600
+
 READ_TOOLS = [t for t, d in TOOLS.items() if d["scope"] == "win:read"]
 CONTROL_TOOLS = [t for t, d in TOOLS.items() if d["scope"] == "win:control"]
 # There is deliberately no default policy: a missing or malformed
@@ -334,7 +351,8 @@ def policy_grant(policy, caller):
         return None
     ceiling = grant.get("scope_ceiling")
     if not isinstance(ceiling, str) \
-            or not set(ceiling.split()) <= {"win:read", "win:control"}:
+            or not set(ceiling.split()) <= {"win:read", "win:control",
+                                            "screen:capture"}:
         return None
     rate = grant.get("rate_per_min", 60)
     if isinstance(rate, bool) or not isinstance(rate, int) \
@@ -478,6 +496,26 @@ def validate(tool, args):
             return "argument max_nodes 1..500"
         if args.get("format") not in (None, "md", "json"):
             return "argument format must be md or json"
+    if tool == "win_delta":
+        if "max_nodes" in args and not (1 <= args["max_nodes"] <= 500):
+            return "argument max_nodes 1..500"
+        for ignored in ("format", "interactive_only", "coords"):
+            if ignored in args:
+                # /delta takes a window, a limit and since_epoch only:
+                # forwarding these would look like they were honoured.
+                return "argument %s is not supported by win_delta" % ignored
+        if "since_epoch" in args and _bad_string(args["since_epoch"], 64):
+            return "argument since_epoch must be 1..64 printable chars"
+    if tool == "win_capture":
+        if "expected_epoch" in args and _bad_string(
+                args["expected_epoch"], 64):
+            return "argument expected_epoch must be 1..64 printable chars"
+        crop = args.get("crop")
+        if crop is not None and not (
+                isinstance(crop, list) and len(crop) == 4
+                and all(isinstance(v, int) and not isinstance(v, bool)
+                        for v in crop)):
+            return "argument crop must be [x, y, w, h] integers"
     if tool == "win_tabtext":
         if "max_chars" in args and not (100 <= args["max_chars"] <= 20000):
             return "argument max_chars 100..20000"
@@ -564,6 +602,12 @@ def build_payload(tool, args):
             if k in args:
                 payload[k] = args[k]
         return "/controls", payload
+    if tool == "win_delta":
+        payload = {"window": args["window"],
+                   "limit": args.get("max_nodes", 200)}
+        if "since_epoch" in args:
+            payload["since_epoch"] = args["since_epoch"]
+        return "/delta", payload
     if tool == "win_screenshot":
         payload = {"scope": args["scope"]}
         if args["scope"] == "window":
@@ -571,6 +615,12 @@ def build_payload(tool, args):
         if args["scope"] == "region":
             payload["region"] = list(args["region"])
         return "/shot", payload
+    if tool == "win_capture":
+        payload = {"window": args["window"]}
+        for k in ("expected_epoch", "crop"):
+            if k in args:
+                payload[k] = args[k]
+        return "/capture", payload
     if tool == "win_tabtext":
         return "/tabtext", {"window": args["window"],
                             "max_chars": args.get("max_chars", 8000)}
@@ -773,6 +823,178 @@ def receipt_ok(tool, args, data):
             and isinstance(vd, dict) \
             and all(_int_field(vd, k) for k in ("x", "y", "w", "h")) \
             and vd["w"] > 0 and vd["h"] > 0
+    if tool == "win_delta":
+        # Two legal shapes: a delta (no controls, add/remove/change
+        # lists) or a full snapshot the driver forced (controls list,
+        # full_required true with a reason). Anything else is refused.
+        if not isinstance(data.get("snapshot"), str) \
+                or not data["snapshot"] \
+                or not _int_field(data, "hwnd") \
+                or not isinstance(data.get("window"), str) \
+                or not isinstance(data.get("tree_hash"), str) \
+                or not data["tree_hash"] \
+                or not isinstance(data.get("window_epoch"), str) \
+                or not data["window_epoch"] \
+                or not isinstance(data.get("boot_id"), str) \
+                or not data["boot_id"] \
+                or not _int_field(data, "count") \
+                or not isinstance(data.get("full_required"), bool):
+            return False
+        # G14: every answer, full or delta, carries the tree hash the
+        # client verifies after applying the patch.
+        if not isinstance(data.get("tree_sha256"), str) \
+                or not re.fullmatch(r"[0-9a-f]{64}", data["tree_sha256"]):
+            return False
+        if data.get("full_required"):
+            if args.get("since_epoch") is not None \
+                    and data.get("since_epoch") != args.get("since_epoch"):
+                return False
+            if data.get("delta") is not False \
+                    or not isinstance(data.get("full_reason"), str) \
+                    or not data["full_reason"] \
+                    or not isinstance(data.get("controls"), list) \
+                    or len(data["controls"]) > args.get("max_nodes", 200) \
+                    or data["count"] != len(data["controls"]):
+                return False
+            seen_nids = set()
+            for node in data["controls"]:
+                # A full response must be verifiable against
+                # tree_sha256 on its own, so the identity fields are
+                # required, typed, and unique.
+                if not isinstance(node, dict) \
+                        or not isinstance(node.get("nid"), str) \
+                        or not node["nid"] \
+                        or node["nid"] in seen_nids \
+                        or "parent_id" not in node \
+                        or not (node["parent_id"] is None
+                                or (isinstance(node["parent_id"], str)
+                                    and node["parent_id"])) \
+                        or not isinstance(node.get("children"), list) \
+                        or not all(isinstance(c, str) and c
+                                   for c in node["children"]):
+                    return False
+                seen_nids.add(node["nid"])
+            for node in data["controls"]:
+                for child in node["children"]:
+                    if child not in seen_nids:
+                        return False
+                if node["parent_id"] is not None \
+                        and node["parent_id"] not in seen_nids:
+                    return False
+            return True
+        if data.get("delta") is not True:
+            return False
+        # The answer must be for the epoch the caller asked about.
+        if args.get("since_epoch") is not None \
+                and data.get("since_epoch") != args.get("since_epoch"):
+            return False
+        for k in ("added", "removed", "changed"):
+            if not isinstance(data.get(k), list):
+                return False
+        if data.get("delta_count") != (len(data["added"])
+                                       + len(data["removed"])
+                                       + len(data["changed"])):
+            return False
+        # Walk order is part of the patch: positions are rebuilt from
+        # it, never from the previous tree's indexes.
+        order = data.get("order")
+        if not isinstance(order, list) \
+                or not all(isinstance(n, str) and n for n in order) \
+                or len(order) != data.get("count") \
+                or len(set(order)) != len(order) \
+                or (order == [] and data.get("count") != 0):
+            return False
+        for row in (data.get("added") or []) + (data.get("changed") or []):
+            if isinstance(row, dict) and row.get("nid") not in order:
+                return False
+        pos = {nid: i for i, nid in enumerate(order)}
+        seen_rows = set()
+        for row in data["added"]:
+            if not isinstance(row, dict) \
+                    or set(row) != {"nid", "index", "fields"} \
+                    or not isinstance(row.get("nid"), str) or not row["nid"] \
+                    or not isinstance(row.get("fields"), dict) \
+                    or set(row["fields"]) != set(ALWAYS_PRESENT) \
+                    or row.get("index") != pos.get(row.get("nid")) \
+                    or row["nid"] in seen_rows:
+                return False
+            seen_rows.add(row["nid"])
+        for row in data["removed"]:
+            # A removal carries the id and nothing else: no previous
+            # values leave the driver.
+            if not isinstance(row, dict) or set(row) != {"nid"} \
+                    or not isinstance(row.get("nid"), str) or not row["nid"]:
+                return False
+            if row["nid"] in pos or row["nid"] in seen_rows:
+                return False
+            seen_rows.add(row["nid"])
+        for row in data["changed"]:
+            # Patch-only: the fields to set, the fields to unset, and
+            # never a previous value.
+            if not isinstance(row, dict) \
+                    or set(row) != {"nid", "index", "set", "unset"} \
+                    or not isinstance(row.get("nid"), str) or not row["nid"] \
+                    or row["nid"] in seen_rows \
+                    or not isinstance(row.get("nid"), str) \
+                    or not _int_field(row, "index") \
+                    or row.get("index") != pos.get(row.get("nid")) \
+                    or not isinstance(row.get("set"), dict) \
+                    or not isinstance(row.get("unset"), list) \
+                    or not all(isinstance(k, str) and k
+                               for k in row["unset"]) \
+                    or not set(row["set"]) <= set(ALWAYS_PRESENT) \
+                    or not set(row["unset"]) <= set(ALWAYS_PRESENT) \
+                    or set(row["unset"]) & set(ALWAYS_PRESENT):
+                return False
+            seen_rows.add(row["nid"])
+        return True
+    if tool == "win_capture":
+        # Inline image only: no file, no path, no streaming. The hash
+        # must match the bytes the receipt carries. The key set is an
+        # allowlist, not a denylist: a field the driver starts sending
+        # should be a decision here, not something that slips through
+        # because nobody thought to forbid it.
+        if not set(data) <= CAPTURE_RECEIPT_KEYS:
+            return False
+        if data.get("mask_scan") not in ("worker", "inproc"):
+            return False
+        px = data.get("capture_px")
+        if px is not None and not (isinstance(px, list) and len(px) == 2
+                                   and all(isinstance(v, int)
+                                           and not isinstance(v, bool)
+                                           for v in px)):
+            return False
+        wrect = data.get("window_rect")
+        if wrect is not None and not (isinstance(wrect, list)
+                                      and len(wrect) == 4
+                                      and all(isinstance(v, int)
+                                              and not isinstance(v, bool)
+                                              for v in wrect)):
+            return False
+        if data.get("format") != "png" \
+                or not _int_field(data, "bytes") or data["bytes"] <= 0 \
+                or data["bytes"] > CAPTURE_RAW_MAX_BYTES \
+                or not _int_field(data, "width") or data["width"] <= 0 \
+                or data["width"] > CAPTURE_HARD_MAX_DIM \
+                or not _int_field(data, "height") or data["height"] <= 0 \
+                or data["height"] > CAPTURE_HARD_MAX_DIM \
+                or not _int_field(data, "mask_count") \
+                or data["mask_count"] < 0 \
+                or not isinstance(data.get("sha256"), str) \
+                or not re.fullmatch(r"[0-9a-f]{64}", data["sha256"]) \
+                or not isinstance(data.get("data_b64"), str) \
+                or not data["data_b64"]:
+            return False
+        if len(data["data_b64"]) > CAPTURE_WIRE_MAX_BYTES:
+            return False
+        try:
+            raw = base64.b64decode(data["data_b64"], validate=True)
+        except Exception:
+            return False
+        if px is not None and px != [data["width"], data["height"]]:
+            return False
+        return (len(raw) == data["bytes"]
+                and hashlib.sha256(raw).hexdigest() == data["sha256"])
     if tool == "win_tree":
         controls = data.get("controls")
         if not isinstance(data.get("snapshot"), str) \

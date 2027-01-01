@@ -1896,14 +1896,18 @@ check("v0.2 the modal receipt records only handle, process, class, hash",
 check("v0.2 the modal receipt never writes the raw title",
       "Secret title" not in _line)
 
-with _patch.object(d, "_modal_state", return_value=_mrec), \
+# Phase 2 put a liveness check ahead of the modal gate, so these
+# modal/epoch ordering checks pin a live target explicitly.
+with _patch.object(d, "_hwnd_alive", return_value=True), \
+        _patch.object(d, "_modal_state", return_value=_mrec), \
         _patch.object(d, "_epoch_current", return_value="ep_abcd_000003"):
     _gate_modal = d._pre_input_gate(
         {"expected_epoch": "ep_abcd_000001"}, 4242)
 check("v0.2 modal is checked before the epoch fence",
       _gate_modal is not None
       and _gate_modal["reason"] == "blocked_by_modal", _gate_modal)
-with _patch.object(d, "_modal_state", return_value=None), \
+with _patch.object(d, "_hwnd_alive", return_value=True), \
+        _patch.object(d, "_modal_state", return_value=None), \
         _patch.object(d, "_epoch_current", return_value="ep_abcd_000003"):
     _gate_epoch = d._pre_input_gate(
         {"expected_epoch": "ep_abcd_000001"}, 4242)
@@ -2062,6 +2066,1490 @@ check("v0.2 typing never sends a letter virtual key, so Caps Lock cannot flip it
       and not any(0x41 <= e[0] <= 0x5A for e in _caps), _caps)
 check("v0.2 the key receipt carries layout and caps state",
       isinstance(d._keyboard_state(), dict))
+
+# --- Phase 2: a closed target never lets input reach the foreground ---
+_orig_alive_p2 = d._hwnd_alive
+try:
+    d._hwnd_alive = lambda hwnd: False
+    with _patch.object(d, "_modal_state",
+                       side_effect=AssertionError("modal consulted")):
+        _gate_dead = d._pre_input_gate({}, 777)
+    check("P2 a dead target refuses before the modal gate",
+          _gate_dead is not None
+          and _gate_dead["reason"] == "stale_ref"
+          and _gate_dead["error"] == "not_sent"
+          and _gate_dead.get("not_dispatched") is True, _gate_dead)
+    check("P2 the dead-target refusal says the window is gone",
+          "gone" in str(_gate_dead.get("detail", "")), _gate_dead)
+
+    # /type with no window hint and a dead snapshot target must send
+    # nothing at all: no keystroke may land in whatever has focus.
+    _sent_p2 = []
+    _orig_typed_ctl = d._typed_control
+    _orig_tgt_hwnd = d._target_hwnd
+    _orig_sut_p2 = d._send_unicode_text
+    try:
+        d._typed_control = lambda body: (None, None)
+        d._target_hwnd = lambda body, snap=None: 777
+        d._send_unicode_text = lambda t, **k: _sent_p2.append(t)
+        _r_p2 = d.type_text({"text": "canary"})
+    finally:
+        d._typed_control = _orig_typed_ctl
+        d._target_hwnd = _orig_tgt_hwnd
+        d._send_unicode_text = _orig_sut_p2
+    check("P2 /type on a dead target sends no keystrokes",
+          _r_p2.get("ok") is False and _sent_p2 == []
+          and _r_p2.get("reason") == "stale_ref", (_r_p2, _sent_p2))
+
+    # And the same gate still lets a live target through.
+    d._hwnd_alive = lambda hwnd: True
+    with _patch.object(d, "_modal_state", return_value=None):
+        check("P2 a live target still passes the gate",
+              d._pre_input_gate({}, 777) is None)
+finally:
+    d._hwnd_alive = _orig_alive_p2
+
+
+# --- Phase 2 A: delta snapshots -------------------------------------------
+import hashlib
+def _rows_from(specs):
+    seen = {}
+    rows = []
+    for i, s in enumerate(specs):
+        key = "%s|%s|%s" % (s.get("aid", ""), s.get("class", ""),
+                            s.get("control_type", ""))
+        n = seen.get(key, 0) + 1
+        seen[key] = n
+        nid = hashlib.sha256(("%s#%d" % (key, n)).encode("utf-8", "replace")
+                             ).hexdigest()[:16]
+        rows.append({"nid": nid, "index": i,
+                     "fields": {k: s.get(k) for k in d._DELTA_FIELDS}})
+    return rows
+
+_base_specs = [
+    {"aid": "ok", "class": "Button", "control_type": "Button", "title": "OK",
+     "enabled": True, "offscreen": False, "rect": [0, 0, 10, 10]},
+    {"aid": "", "class": "Edit", "control_type": "Edit", "title": "Body",
+     "enabled": True, "offscreen": False, "rect": [0, 10, 100, 40]},
+    {"aid": "cancel", "class": "Button", "control_type": "Button",
+     "title": "Cancel", "enabled": True, "offscreen": False,
+     "rect": [0, 40, 10, 50]},
+]
+_prev_rows = _rows_from(_base_specs)
+_new_specs = [
+    {"aid": "ok", "class": "Button", "control_type": "Button", "title": "OK",
+     "enabled": False, "offscreen": False, "rect": [0, 0, 10, 10]},   # changed
+    {"aid": "", "class": "Edit", "control_type": "Edit", "title": "Body",
+     "enabled": True, "offscreen": False, "rect": [0, 10, 100, 40]},  # same
+    {"aid": "help", "class": "Button", "control_type": "Button",
+     "title": "Help", "enabled": True, "offscreen": False,
+     "rect": [0, 50, 10, 60]},                                        # added
+]                                                                    # cancel removed
+_new_rows = _rows_from(_new_specs)
+_added, _removed, _changed = d._diff_trees(_prev_rows, _new_rows)
+_rebuilt = d.apply_delta(_prev_rows, _added, _removed, _changed)
+check("G7 delta finds one add, one remove, one change",
+      len(_added) == 1 and len(_removed) == 1 and len(_changed) == 1
+      and _changed[0]["set"] == {"enabled": False}
+      and _changed[0]["unset"] == [], (_added, _removed, _changed))
+check("G7 prev tree + delta reconstructs the fresh tree exactly",
+      _rebuilt == sorted(_new_rows, key=lambda r: r["index"]),
+      (_rebuilt, _new_rows))
+check("G7 a node whose identity key repeats keeps a distinct nid",
+      len({r["nid"] for r in _rows_from([
+          {"aid": "", "class": "Text", "control_type": "Text"},
+          {"aid": "", "class": "Text", "control_type": "Text"}])}) == 2)
+
+# G13: RuntimeId primary, sibling-scoped fallback only on empty/duplicate.
+def _idn(rid=None, prid=None, aid="", cls="Button", ctype="Button"):
+    return {"control_type": ctype, "class": cls, "_aid": aid,
+            "_rid": tuple(rid) if rid else None,
+            "_prid": tuple(prid) if prid else None}
+
+_ids = d._assign_ids([_idn((42, 1)), _idn((42, 2)),
+                      _idn(None, aid="dup"), _idn(None, aid="dup")])
+check("G13 a unique RuntimeId is the node identity",
+      _ids[0]["nid"].startswith("r:") and _ids[1]["nid"].startswith("r:")
+      and _ids[0]["nid"] != _ids[1]["nid"], [n["nid"] for n in _ids])
+check("G13 an empty RuntimeId falls back to a sibling-scoped hash",
+      _ids[2]["nid"].startswith("f:") and _ids[3]["nid"].startswith("f:")
+      and _ids[2]["nid"] != _ids[3]["nid"], [n["nid"] for n in _ids])
+_dup = d._assign_ids([_idn((7, 1)), _idn((7, 1))])
+check("G13 a duplicated RuntimeId falls back rather than collide",
+      all(n["nid"].startswith("f:") for n in _dup)
+      and _dup[0]["nid"] != _dup[1]["nid"], [n["nid"] for n in _dup])
+_tree_ids = d._assign_ids([_idn((1, 1)), _idn((1, 2), prid=(1, 1)),
+                           _idn((1, 3), prid=(1, 1))])
+check("G13 a child carries its parent's id and the parent lists children",
+      _tree_ids[1]["parent_id"] == _tree_ids[0]["nid"]
+      and _tree_ids[2]["parent_id"] == _tree_ids[0]["nid"]
+      and _tree_ids[0]["children"] == [_tree_ids[1]["nid"],
+                                       _tree_ids[2]["nid"]],
+      (_tree_ids[0]["children"], _tree_ids[1]["parent_id"]))
+
+# G14: tree hash on full and delta, and a patch-only change.
+_rows_a = _rows_from(_base_specs)
+_rows_b = _rows_from(_new_specs)
+_h_a, _h_b = d._tree_sha256(_rows_a), d._tree_sha256(_rows_b)
+check("G14 the tree hash changes when the tree changes", _h_a != _h_b)
+_a2, _r2, _c2 = d._diff_trees(_rows_a, _rows_b)
+check("G14 prev + delta hashes to the fresh tree",
+      d._tree_sha256(d.apply_delta(_rows_a, _a2, _r2, _c2)) == _h_b)
+check("G14 a change never carries a previous value",
+      all(("set" in c and "unset" in c and "fields" not in c)
+          for c in _c2), _c2)
+_rows_unset = _rows_from(_base_specs)
+_rows_unset[0]["fields"]["parent_id"] = "r:deadbeef"
+_a3, _r3, _c3 = d._diff_trees(_rows_unset, _rows_a)
+# G14: removing a node shifts every index after it, so the patch
+# carries walk order and the reconstruction renumbers from it.
+_rows_ord = [dict(r, index=i) for i, r in enumerate(_rows_a)]
+_reordered = [dict(r, index=i)
+              for i, r in enumerate(r for j, r in enumerate(_rows_a)
+                                    if j != 1)]
+_a4, _r4, _c4 = d._diff_trees(_rows_ord, _reordered)
+_rebuilt_ord = d.apply_delta(_rows_ord, _a4, _r4, _c4,
+                             order=[r["nid"] for r in _reordered])
+check("G14 a removal renumbers the nodes after it",
+      [r["index"] for r in _rebuilt_ord] == [0, 1]
+      and d._tree_sha256(_rebuilt_ord) == d._tree_sha256(_reordered),
+      _rebuilt_ord)
+check("G14 a null on an always-present field is a set, not an unset",
+      len(_c3) == 1 and _c3[0]["set"] == {"parent_id": None}
+      and _c3[0]["unset"] == [], _c3)
+def _real_rows(specs):
+    """Rows shaped like the driver's: always-present keys included."""
+    rows = _rows_from(specs)
+    for r in rows:
+        r["fields"].setdefault("parent_id", None)
+        r["fields"].setdefault("children", [])
+    return rows
+_ra, _ru = _real_rows(_base_specs), _real_rows(_base_specs)
+_ru[0]["fields"]["parent_id"] = "r:deadbeef"
+_aa, _rr, _cc = d._diff_trees(_ru, _ra)
+check("G14 a reparent to root rebuilds to the fresh tree's hash",
+      d._tree_sha256(d.apply_delta(_ru, _aa, _rr, _cc,
+                                   order=[r["nid"] for r in _ra]))
+      == d._tree_sha256(_ra), _cc)
+# A duplicated parent RuntimeId must not hand its children the first
+# duplicate's id; the link is left unknown instead.
+_dup_parent = d._assign_ids([_idn((5, 1)), _idn((5, 1)),
+                             _idn((5, 2), prid=(5, 1))])
+check("G14 a duplicated parent leaves the child link unknown",
+      _dup_parent[2]["parent_id"] is None, _dup_parent[2]["parent_id"])
+# The same tree walked under a different process identity hashes
+# differently, so a pid reused by the same image cannot reuse a tree.
+_scope_a = d._assign_ids([_idn((9, 1))], scope=(101, {"pid": 7, "created": 1}))
+_scope_b = d._assign_ids([_idn((9, 1))], scope=(101, {"pid": 7, "created": 2}))
+# Cache: the ceiling never drops a window below the floor and never
+# drops the tree just stored.
+d._SNAP_TREES.clear()
+for hwnd in (1, 2):
+    for e in range(8):
+        d._SNAP_TREES[(hwnd, "ep%d" % e)] = {
+            "nodes": [], "hash": "h", "boot": "b", "ts_mono": float(e),
+            "tree_sha256": "t", "opts": None, "redaction": "r",
+            "identity": {}, "bytes": 3 * 1024 * 1024}
+d._trim_tree_bytes(protect=(2, "ep0"))
+_counts = {}
+for k in d._SNAP_TREES:
+    _counts[k[0]] = _counts.get(k[0], 0) + 1
+check("G14 the byte trim keeps at least four trees per window",
+      _counts.get(1, 0) >= 4 and _counts.get(2, 0) >= 4, _counts)
+check("G14 the byte trim never evicts the tree just stored",
+      (2, "ep0") in d._SNAP_TREES)
+d._wipe_trees(1)
+check("G14 a wipe of one window leaves the other window's trees",
+      1 not in {k[0] for k in d._SNAP_TREES} and 2 in {k[0] for k in d._SNAP_TREES})
+d._wipe_trees()
+check("G14 a full wipe clears every cached tree", not d._SNAP_TREES)
+# An oversized single tree is refused at store time, so the next call
+# gets a full snapshot instead of an unchecked delta.
+d._remember_tree(9, "epbig", [], "h", tree_sha256="t")
+d._SNAP_TREES[(9, "epbig")]["bytes"] = d._SNAP_MAX_ENTRY_BYTES + 1
+d._SNAP_TREES.pop((9, "epbig"), None)
+d._remember_tree(9, "epbig", [{"nid": "n", "index": 0,
+                               "fields": {"title": "x" * 9000000}}],
+                 "h", tree_sha256="t")
+# The cache is cleared in the process that serves the walk, which is
+# the UIA worker when that is on - not only in the main handler.
+class _EmptySpec:
+    def descendants(self):
+        return []
+_orig_stop_p2 = d.stop_latched
+d._SNAP_TREES.clear()
+d._SNAP_TREES[(7, "ep")] = {"nodes": [], "hash": "h", "boot": "b",
+                            "ts_mono": 0.0, "tree_sha256": "t",
+                            "opts": None, "redaction": "r",
+                            "identity": {}, "bytes": 10}
+d.stop_latched = lambda: True
+d._walk_controls(_EmptySpec(), 7, 10, False)
+check("G14 a walk served under the stop latch clears the cache it owns",
+      not d._SNAP_TREES)
+d.stop_latched = _orig_stop_p2
+# Wipe call sites: a stop or a denylisted target must not be re-cached
+# by the next store, and closing a window must drop its trees.
+d._SNAP_TREES.clear()
+d.stop_latched = lambda: True
+d._remember_tree(7, "epstop", [], "h", tree_sha256="t", title="Notepad")
+check("G14 a store under the stop latch leaves nothing cached",
+      not d._SNAP_TREES)
+d.stop_latched = _orig_stop_p2
+d._SNAP_TREES[(7, "epdeny")] = {"nodes": [], "hash": "h", "boot": "b",
+                                "ts_mono": 0.0, "tree_sha256": "t",
+                                "opts": None, "redaction": "r",
+                                "identity": {}, "bytes": 10}
+_orig_denied_p2 = d._denied
+d._denied = lambda t, u: "refused: denylisted window title"
+d._remember_tree(7, "epdeny2", [], "h", tree_sha256="t", title="Bank")
+check("G14 a denylisted target is wiped and not re-cached",
+      not d._SNAP_TREES)
+d._denied = _orig_denied_p2
+class _CloseSpec:
+    def close(self):
+        return None
+_orig_find_p2 = d.find_window_spec
+_orig_hwnd2 = d._window_hwnd
+_orig_alive2 = d._hwnd_alive
+_orig_focus2 = d._capture_focus_state
+_orig_restore2 = d._restore_focus_state
+_orig_mark2 = d._mark_agent_input
+d.find_window_spec = lambda w: _CloseSpec()
+d._window_hwnd = lambda spec: 7
+d._hwnd_alive = lambda h: False
+d._capture_focus_state = lambda: {"hwnd": None, "cursor": None}
+d._restore_focus_state = lambda s: True
+d._mark_agent_input = lambda *a, **k: None
+d._SNAP_TREES[(7, "epclose")] = {"nodes": [], "hash": "h", "boot": "b",
+                                 "ts_mono": 0.0, "tree_sha256": "t",
+                                 "opts": None, "redaction": "r",
+                                 "identity": {}, "bytes": 10}
+_ = d.close({"window": "Notepad"})
+check("G14 closing a window drops that window's cached trees",
+      not d._SNAP_TREES)
+d.find_window_spec = _orig_find_p2
+d._window_hwnd = _orig_hwnd2
+d._hwnd_alive = _orig_alive2
+d._capture_focus_state = _orig_focus2
+d._restore_focus_state = _orig_restore2
+d._mark_agent_input = _orig_mark2
+# A window that is gone leaves no trees behind, even with no handle.
+d._SNAP_TREES.clear()
+d._remember_tree(7, "epgone", [], "h", tree_sha256="t", title="Gone App")
+d._wipe_trees_title("Gone App")
+check("G14 a tree is dropped by title when its window is gone",
+      not d._SNAP_TREES)
+d._remember_tree(7, "epsub", [], "h", tree_sha256="t", title="Notepad")
+d._wipe_trees_title("Note")
+check("G14 a substring window argument still drops the tree",
+      not d._SNAP_TREES)
+d._remember_tree(7, "epsub2", [], "h", tree_sha256="t", title="Notepad")
+d._wipe_trees_title("notepad - untitled")
+check("G14 a longer window argument still drops the tree",
+      not d._SNAP_TREES)
+# The TTL is enforced on activity; idle retention is unbounded and
+# stated as such rather than described as a timer.
+d._SNAP_TREES.clear()
+d._SNAP_TREES[(7, "old")] = {"nodes": [], "hash": "h", "boot": "b",
+                             "ts_mono": d.time.monotonic() - 500.0,
+                             "tree_sha256": "t", "opts": None,
+                             "redaction": "r", "identity": {},
+                             "bytes": 10, "title": "Notepad"}
+d._SNAP_TREES[(7, "fresh")] = dict(d._SNAP_TREES[(7, "old")],
+                                   ts_mono=d.time.monotonic())
+d._prune_trees()
+check("G14 the TTL prune drops only the expired tree",
+      (7, "old") not in d._SNAP_TREES and (7, "fresh") in d._SNAP_TREES)
+d._SNAP_TREES.clear()
+d.stop_latched = lambda: False
+d._remember_tree(9, "epbig", [{"nid": "n", "index": 0,
+                               "fields": {"title": "x" * 9000000}}],
+                 "h", tree_sha256="t", title="Big")
+check("G14 an oversized tree is not cached at all",
+      (9, "epbig") not in d._SNAP_TREES, len(d._SNAP_TREES))
+d.stop_latched = _orig_stop_p2
+# Erasure reaches the process that owns the cache: the worker op clears
+# it, and the stop path asks the worker for it.
+d._SNAP_TREES.clear()
+d._SNAP_TREES[(7, "w")] = {"nodes": [], "hash": "h", "boot": "b",
+                           "ts_mono": 0.0, "tree_sha256": "t",
+                           "opts": None, "redaction": "r",
+                           "identity": {}, "bytes": 10, "title": "N"}
+_wiped = d._wipe_cache_op()
+check("G14 the worker wipe op erases the cache and reports the count",
+      _wiped == {"ok": True, "wiped": 1} and not d._SNAP_TREES, _wiped)
+class _WorkerStub:
+    def __init__(self):
+        self.ops = []
+    def alive(self):
+        return True
+    def call(self, op, body):
+        self.ops.append(op)
+        return ({"ok": True, "wiped": 0}, "ok")
+_orig_worker = d._UIA[0]
+_orig_enabled = d.UIA_WORKER_ENABLED
+d.UIA_WORKER_ENABLED = True
+d._UIA[0] = _WorkerStub()
+d._worker_wipe_cache()
+check("G14 the stop path asks the worker to erase its cache",
+      d._UIA[0].ops == ["__wipe_cache"], d._UIA[0].ops)
+d._UIA[0] = _orig_worker
+d.UIA_WORKER_ENABLED = _orig_enabled
+# /controls must refuse under the latch too, and a stop that latches
+# mid-walk must not ride out on the response already in flight.
+class _OneSpec:
+    def descendants(self):
+        return []
+_orig_stop3 = d.stop_latched
+d._SNAP_TREES.clear()
+d.stop_latched = lambda: True
+_ctl = d._take_snapshot(_OneSpec(), 7, "Notepad", 10, False)
+check("G14 a latched stop refuses a snapshot, not just a delta",
+      isinstance(_ctl, dict) and _ctl.get("ok") is False
+      and _ctl.get("reason") == "emergency_stop" and not d._SNAP_TREES,
+      _ctl if isinstance(_ctl, dict) else _ctl)
+d.stop_latched = _orig_stop3
+_orig_walk_latch = d._walk_controls
+def _walk_then_latch(*a, **k):
+    d.stop_latched = lambda: True
+    return ([], [], 0, False)
+d._walk_controls = _walk_then_latch
+_mid = d._take_snapshot(_OneSpec(), 7, "Notepad", 10, False)
+check("G14 a stop that latches mid-walk discards the walk",
+      isinstance(_mid, dict) and _mid.get("ok") is False
+      and _mid.get("reason") == "emergency_stop" and not d._SNAP_TREES,
+      _mid if isinstance(_mid, dict) else _mid)
+d._walk_controls = _orig_walk_latch
+d.stop_latched = _orig_stop3
+# The stop record carries the worker wipe outcome, including a skip and
+# a failure, so a hung worker cannot look like a clean stop.
+_orig_stop_latch_file = d.STOP_LATCH
+import tempfile as _tf
+_tmpdir = _tf.mkdtemp()
+d.STOP_LATCH = _tmpdir + "/stop.latch"
+d._UIA[0] = _WorkerStub()
+d.UIA_WORKER_ENABLED = False
+_rec1 = d._latch_stop(reason="test", trigger="test")
+check("G14 the stop record says when the worker was not running",
+      isinstance(_rec1, dict) and _rec1.get("worker_wipe") == "worker_off",
+      _rec1.get("worker_wipe") if isinstance(_rec1, dict) else _rec1)
+d.UIA_WORKER_ENABLED = True
+class _BadWorker(_WorkerStub):
+    def call(self, op, body):
+        return ({"ok": False, "error": "timeout"}, "timeout")
+d._UIA[0] = _BadWorker()
+_rec2 = d._latch_stop(reason="test", trigger="test")
+check("G14 a failed worker wipe is recorded, not swallowed",
+      isinstance(_rec2, dict)
+      and str(_rec2.get("worker_wipe", "")).startswith("failed:"),
+      _rec2.get("worker_wipe") if isinstance(_rec2, dict) else _rec2)
+d._UIA[0] = _WorkerStub()
+_rec3 = d._latch_stop(reason="test", trigger="test")
+check("G14 a successful worker wipe is recorded with its count",
+      isinstance(_rec3, dict)
+      and str(_rec3.get("worker_wipe", "")).startswith("wiped:"),
+      _rec3.get("worker_wipe") if isinstance(_rec3, dict) else _rec3)
+# Restored: these two were dropped in the Stage B patch without a word in
+# the report. They cover the wipe outcome reaching the latch file, and
+# the /controls entry itself refusing under the latch rather than only
+# the snapshot helper the other tests call.
+_on_disk = _json.load(open(_tmpdir + "/stop.latch", encoding="utf-8"))
+check("G14 the worker-wipe outcome is written to the latch file",
+      isinstance(_on_disk, dict)
+      and str(_on_disk.get("worker_wipe", "")).startswith("wiped:"),
+      _on_disk.get("worker_wipe") if isinstance(_on_disk, dict) else _on_disk)
+_orig_find_c2 = d.find_window_spec
+_orig_hwnd_c2 = d._window_hwnd
+_orig_alive_c2 = d._hwnd_alive
+class _SpecCtl:
+    def descendants(self):
+        return []
+d.find_window_spec = lambda w: _SpecCtl()
+d._window_hwnd = lambda spec: 7
+d._hwnd_alive = lambda h: True
+d.stop_latched = lambda: True
+_ctl_entry = d.controls({"window": "Notepad"})
+check("G14 the /controls entry refuses under the latch",
+      isinstance(_ctl_entry, dict) and _ctl_entry.get("ok") is False
+      and _ctl_entry.get("reason") == "emergency_stop", _ctl_entry)
+d.stop_latched = _orig_stop3
+d.find_window_spec = _orig_find_c2
+d._window_hwnd = _orig_hwnd_c2
+d._hwnd_alive = _orig_alive_c2
+d._UIA[0] = _orig_worker
+d.UIA_WORKER_ENABLED = _orig_enabled
+d.STOP_LATCH = _orig_stop_latch_file
+import os as _os
+_os.remove(_tmpdir + "/stop.latch")
+_os.rmdir(_tmpdir)
+check("G14 a node id is scoped to the process, not just the window",
+      _scope_a[0]["nid"] != _scope_b[0]["nid"],
+      (_scope_a[0]["nid"], _scope_b[0]["nid"]))
+
+# End to end through the op, with the walk mocked: first a full, then a
+# delta against the epoch it returned.
+_orig_walk_p2 = d._walk_controls
+_orig_find_p2 = d.find_window_spec
+_orig_hwnd_p2 = d._window_hwnd
+_orig_alive_p2b = d._hwnd_alive
+_orig_boot_p2 = d._BOOT_ID
+_walk_state = {"specs": _base_specs}
+def _fake_walk(spec, hwnd, limit, interactive, deadline_s=5.0,
+               max_walked=2000, identity=None):
+    out, nodes = [], []
+    for i, s in enumerate(_walk_state["specs"]):
+        node = {"index": i, "title": s.get("title", ""),
+                "control_type": s.get("control_type", ""),
+                "class": s.get("class", ""), "enabled": s.get("enabled", True),
+                "offscreen": s.get("offscreen", False),
+                "rect": list(s.get("rect") or [])}
+        out.append(node)
+        nodes.append(dict(node, el=None, nid=_rows_from([s])[0]["nid"]
+                          if i == 0 else None))
+    # rebuild nids the same way the real walk does
+    seen = {}
+    for i, (node, spec_i) in enumerate(zip(out, _walk_state["specs"])):
+        key = "%s|%s|%s" % (spec_i.get("aid", ""), node["class"],
+                            node["control_type"])
+        n = seen.get(key, 0) + 1
+        seen[key] = n
+        nodes[i]["nid"] = hashlib.sha256(
+            ("%s#%d" % (key, n)).encode("utf-8", "replace")).hexdigest()[:16]
+    return out, nodes, len(out), False
+try:
+    d._walk_controls = _fake_walk
+    d.find_window_spec = lambda w: object()
+    d._window_hwnd = lambda spec: 909
+    d._hwnd_alive = lambda h: True
+    d._SNAP_TREES.clear()
+    # Every delta needs a readable process creation time: without one
+    # the driver refuses to serve a delta at all.
+    _orig_ident0_p2 = d._proc_identity
+    d._proc_identity = lambda h: {"pid": 1, "image": "x.exe", "created": 1}
+    _full1 = d.delta_controls({"window": "Notepad"})
+    check("G8 no since_epoch returns a full snapshot, flagged",
+          _full1.get("ok") and _full1.get("full_required") is True
+          and _full1.get("full_reason") == "since_epoch_missing"
+          and _full1.get("delta") is False, _full1.get("full_reason"))
+    _ep1 = _full1["window_epoch"]
+    # A 3-node tree can never be a delta: one change is already 33%.
+    # Use a 10-node window so 1 add + 1 remove + 1 change is 30%.
+    _walk_state["specs"] = _base_specs
+    _full1 = d.delta_controls({"window": "Notepad"})
+    _ep1 = _full1["window_epoch"]
+    _wide = [{"aid": "b%d" % i, "class": "Button", "control_type": "Button",
+              "title": "B%d" % i, "enabled": True, "offscreen": False,
+              "rect": [0, i * 10, 50, i * 10 + 10]} for i in range(10)]
+    _wide_new = [dict(x) for x in _wide]
+    _wide_new[0]["enabled"] = False          # changed
+    _wide_new.pop(1)                          # removed
+    _wide_new.append({"aid": "extra", "class": "Button",
+                      "control_type": "Button", "title": "Extra",
+                      "enabled": True, "offscreen": False,
+                      "rect": [0, 200, 50, 210]})   # added
+    _walk_state["specs"] = _wide
+    _wide_full = d.delta_controls({"window": "Notepad"})
+    _wide_ep = _wide_full["window_epoch"]
+    _walk_state["specs"] = _wide_new
+    _delta1 = d.delta_controls({"window": "Notepad", "since_epoch": _wide_ep})
+    check("G7 the op returns add/remove/change for a known epoch",
+          _delta1.get("ok") and _delta1.get("delta") is True
+          and _delta1.get("full_required") is False
+          and len(_delta1["added"]) == 1 and len(_delta1["removed"]) == 1
+          and len(_delta1["changed"]) == 1
+          and _delta1["delta_count"] == 3,
+          (_delta1.get("full_reason"), _delta1.get("delta_count")))
+    _unknown = d.delta_controls({"window": "Notepad",
+                                 "since_epoch": "ep_dead_000001"})
+    check("G8 an unknown since_epoch demands a full snapshot",
+          _unknown.get("full_required") is True
+          and _unknown.get("full_reason") == "since_epoch_unknown",
+          _unknown.get("full_reason"))
+    d._BOOT_ID = "boot-other"
+    _boot = d.delta_controls({"window": "Notepad", "since_epoch": _ep1})
+    check("G8 a boot mismatch demands a full snapshot",
+          _boot.get("full_required") is True
+          and _boot.get("full_reason") == "boot_mismatch",
+          _boot.get("full_reason"))
+    d._BOOT_ID = _orig_boot_p2
+    # G14: a different walk option, a redaction version change and a
+    # different process behind the same handle all force a full.
+    # The epoch entry is rewritten by the next walk, so pin the older
+    # tree by taking a second snapshot that changes it.
+    _walk_state["specs"] = _wide
+    _opt_full = d.delta_controls({"window": "Notepad"})
+    _opt_ep = _opt_full["window_epoch"]
+    _walk_state["specs"] = [dict(x) for x in _wide]
+    _walk_state["specs"][0]["title"] = "B0 changed"
+    d.delta_controls({"window": "Notepad"})
+    _opt_delta = d.delta_controls({"window": "Notepad",
+                                   "since_epoch": _opt_ep, "limit": 50})
+    # Pinned from the live retest: an unchanged tree with a different
+    # limit serves a truthful empty delta, because the epoch entry is
+    # re-cached by the walk. This is accepted behaviour, not a gap.
+    _walk_state["specs"] = _wide
+    _same_full = d.delta_controls({"window": "Notepad"})
+    _same_ep = _same_full["window_epoch"]
+    _same_delta = d.delta_controls({"window": "Notepad",
+                                    "since_epoch": _same_ep, "limit": 50})
+    check("G14 an unchanged tree with a different limit serves an empty delta",
+          _same_delta.get("delta") is True
+          and _same_delta.get("delta_count") == 0,
+          (_same_delta.get("full_reason"), _same_delta.get("delta_count")))
+    check("G14 a different walk option demands a full snapshot",
+          _opt_delta.get("full_reason") == "options_mismatch",
+          _opt_delta.get("full_reason"))
+    d._SNAP_TREES[(909, _opt_ep)]["redaction"] = "redact-0"
+    _red_delta = d.delta_controls({"window": "Notepad",
+                                   "since_epoch": _opt_ep})
+    check("G14 a redaction version change demands a full snapshot",
+          _red_delta.get("full_reason") == "redaction_version_mismatch",
+          _red_delta.get("full_reason"))
+    # scope: a different process behind the same handle forces a full
+    _orig_ident_p2 = d._proc_identity
+    d._proc_identity = lambda h: {"pid": 10, "image": "a.exe", "created": 1}
+    _walk_state["specs"] = _wide
+    _sc_full = d.delta_controls({"window": "Notepad"})
+    _sc_ep = _sc_full["window_epoch"]
+    _walk_state["specs"] = [dict(x) for x in _wide]
+    _walk_state["specs"][0]["title"] = "B0 again"
+    d._proc_identity = lambda h: {"pid": 10, "image": "a.exe", "created": 2}
+    _sc_delta = d.delta_controls({"window": "Notepad", "since_epoch": _sc_ep})
+    d._proc_identity = lambda h: {}
+    _unread_full = d.delta_controls({"window": "Notepad"})
+    _unread_ep = _unread_full["window_epoch"]
+    _unread = d.delta_controls({"window": "Notepad",
+                                "since_epoch": _unread_ep})
+    # prev side unreadable, current readable: still refused
+    d._proc_identity = lambda h: {"pid": 1, "image": "x.exe", "created": 1}
+    _pv_full = d.delta_controls({"window": "Notepad"})
+    _pv_ep = _pv_full["window_epoch"]
+    if (909, _pv_ep) in d._SNAP_TREES:
+        d._SNAP_TREES[(909, _pv_ep)]["identity"] = {"pid": 1}
+    _walk_state["specs"] = [dict(x) for x in _wide]
+    _walk_state["specs"][0]["title"] = "B0 prev"
+    _pv_delta = d.delta_controls({"window": "Notepad", "since_epoch": _pv_ep})
+    check("G14 an unreadable previous identity also refuses a delta",
+          _pv_delta.get("full_reason") == "scope_unreadable",
+          _pv_delta.get("full_reason"))
+    d._proc_identity = lambda h: {}
+    check("G14 an unreadable creation time refuses a delta outright",
+          _unread.get("full_reason") == "scope_unreadable",
+          _unread.get("full_reason"))
+    d._proc_identity = lambda h: {"pid": 10, "image": "a.exe", "created": 1}
+    check("G14 a reused pid with a new process forces a full snapshot",
+          _sc_delta.get("full_reason") == "scope_mismatch",
+          _sc_delta.get("full_reason"))
+    d._proc_identity = _orig_ident_p2
+    # a delta whose payload is over 60% of the full response forces a full
+    _fat = [{"aid": "f%d" % i, "class": "Button", "control_type": "Button",
+             "title": "F%d" % i, "enabled": True, "offscreen": False,
+             "rect": [0, i * 10, 50, i * 10 + 10]} for i in range(5)]
+    _walk_state["specs"] = _fat
+    _fat_full = d.delta_controls({"window": "Notepad"})
+    _fat_ep = _fat_full["window_epoch"]
+    _fat_new = [dict(x) for x in _fat]
+    _fat_new[0]["title"] = "F0 " + ("x" * 3000)
+    _walk_state["specs"] = _fat_new
+    _fat_delta = d.delta_controls({"window": "Notepad",
+                                   "since_epoch": _fat_ep})
+    check("G14 a delta over 60% of the full response demands a full",
+          _fat_delta.get("full_reason") == "delta_bytes_too_large",
+          _fat_delta.get("full_reason"))
+    # the self-check fails closed if a patch does not rebuild its tree
+    _orig_apply_p2 = d.apply_delta
+    d.apply_delta = lambda *a, **k: [{"nid": "x", "index": 0, "fields": {}}]
+    _walk_state["specs"] = _wide
+    _hc_full = d.delta_controls({"window": "Notepad"})
+    _hc_ep = _hc_full["window_epoch"]
+    _walk_state["specs"] = _wide_new
+    _hc_delta = d.delta_controls({"window": "Notepad", "since_epoch": _hc_ep})
+    check("G14 a patch that does not rebuild its tree forces a full",
+          _hc_delta.get("full_reason") == "hash_self_check_failed",
+          _hc_delta.get("full_reason"))
+    d.apply_delta = _orig_apply_p2
+    # Op-level: a denylisted target, a dead target and a stop latch each
+    # leave nothing cached and serve nothing from a delta.
+    _walk_state["specs"] = _wide
+    d.delta_controls({"window": "Notepad"})
+    _deny_orig = d._denied
+    d._denied = lambda t, u: "refused: denylisted window title"
+    _deny_r = d.delta_controls({"window": "Notepad"})
+    check("G14 a denylisted target serves no delta and keeps no trees",
+          _deny_r.get("ok") is False and not d._SNAP_TREES,
+          (_deny_r.get("error"), len(d._SNAP_TREES)))
+    d._denied = _deny_orig
+    # A window that is gone, found by a substring of its title, drops the
+    # tree stored under the full title.
+    d._SNAP_TREES.clear()
+    d._remember_tree(7, "epgone2", [], "h", tree_sha256="t",
+                     title="Gone App")
+    _orig_find3 = d.find_window_spec
+    d.find_window_spec = lambda w: None
+    _gone_r = d.delta_controls({"window": "Gone"})
+    check("G14 a substring window argument drops the tree when no spec is found",
+          _gone_r.get("ok") is False and not d._SNAP_TREES,
+          (_gone_r.get("error"), len(d._SNAP_TREES)))
+    d.find_window_spec = _orig_find3
+    _walk_state["specs"] = _wide
+    d.delta_controls({"window": "Notepad"})
+    _alive_orig = d._hwnd_alive
+    d._hwnd_alive = lambda h: False
+    _dead_r = d.delta_controls({"window": "Notepad"})
+    check("G14 a dead target serves nothing and keeps no trees",
+          _dead_r.get("ok") is False and not d._SNAP_TREES,
+          (_dead_r.get("error"), len(d._SNAP_TREES)))
+    d._hwnd_alive = _alive_orig
+    _walk_state["specs"] = _wide
+    d.delta_controls({"window": "Notepad"})
+    d.stop_latched = lambda: True
+    _stop_r = d.delta_controls({"window": "Notepad"})
+    check("G14 a stop latch refuses a delta outright, no walk, no cache",
+          _stop_r.get("ok") is False
+          and _stop_r.get("reason") == "emergency_stop"
+          and not d._SNAP_TREES,
+          (_stop_r.get("reason"), len(d._SNAP_TREES)))
+    d.stop_latched = _orig_stop_p2
+    # Oversized delta: a tree that changes almost every node.
+    d._SNAP_TREES.clear()
+    _walk_state["specs"] = _base_specs
+    _full2 = d.delta_controls({"window": "Notepad"})
+    _ep2 = _full2["window_epoch"]
+    _walk_state["specs"] = [
+        {"aid": "n%d" % i, "class": "Button", "control_type": "Button",
+         "title": "B%d" % i, "enabled": True, "offscreen": False,
+         "rect": [0, i, 10, i + 1]} for i in range(6)]
+    _big = d.delta_controls({"window": "Notepad", "since_epoch": _ep2})
+    check("G8 a delta over 40% of the tree demands a full snapshot",
+          _big.get("full_required") is True
+          and _big.get("full_reason") == "delta_too_large"
+          and isinstance(_big.get("controls"), list), _big.get("full_reason"))
+    check("G8 the forced full carries the whole tree, not a partial",
+          len(_big.get("controls") or []) == 6, len(_big.get("controls") or []))
+finally:
+    d._walk_controls = _orig_walk_p2
+    d.find_window_spec = _orig_find_p2
+    d._window_hwnd = _orig_hwnd_p2
+    d._hwnd_alive = _orig_alive_p2b
+    d._BOOT_ID = _orig_boot_p2
+    d._SNAP_TREES.clear()
+
+
+# --- Phase 2 B: PrintWindow capture gates --------------------------------
+import base64
+from PIL import Image as _PILImage
+from PIL import ImageDraw as _PILDraw
+
+_orig_flag = d.CAPTURE_FLAG
+_orig_find_c = d.find_window_spec
+_orig_hwnd_c = d._window_hwnd
+_orig_alive_c = d._hwnd_alive
+_orig_title_c = d._spec_title
+_orig_denied_c = d._denied
+_orig_aff_c = d._capture_affinity
+_orig_elev_c = d._capture_elevated
+_orig_pw_c = d._capture_printwindow
+_orig_modal_c = d._modal_state
+_orig_epoch_c = d._epoch_current
+_orig_snap_c = d._take_snapshot
+_orig_ident_c = d._proc_identity
+_orig_latch_c = d._latch_gate
+_orig_stop_c = d._stop_refusal
+_orig_human_c = d._human_active_now
+_orig_idle_c = d.user_idle_ms
+_orig_url_c = d._address_bar_url
+_orig_maskrects_c = d._capture_mask_rects
+_orig_bookend_c = d._capture_bookend
+_orig_rect_c = d._window_rect
+
+
+def _good_image(w=120, h=80, colour=(200, 30, 30)):
+    im = _PILImage.new("RGB", (w, h), colour)
+    _PILDraw.Draw(im).rectangle([0, 0, w // 2, h // 2], fill=(10, 200, 10))
+    return im
+
+
+def _wire_capture(**kw):
+    d.find_window_spec = kw.get("find", lambda w: object())
+    d._window_hwnd = kw.get("hwnd", lambda spec: 4242)
+    d._hwnd_alive = kw.get("alive", lambda h: True)
+    d._spec_title = kw.get("title", lambda spec: "Notepad")
+    d._denied = kw.get("denied", lambda t, u: None)
+    d._capture_affinity = kw.get("aff", lambda h: (True, None))
+    d._capture_elevated = kw.get("elev", lambda h: (False, None))
+    d._capture_printwindow = kw.get("pw", lambda h: (_good_image(), None, None))
+    d._modal_state = kw.get("modal", lambda h: None)
+    d._epoch_current = kw.get("epoch", lambda h: "ep_abcd_000001")
+    d._take_snapshot = kw.get("snap", lambda *a, **k: {"controls": []})
+    d._proc_identity = kw.get("ident", lambda h: {"image": "notepad.exe"})
+    d._stop_refusal = kw.get("latch", lambda: None)
+    # Capture reads the idle clock itself now, fail-closed; a stub that
+    # returned False from a helper capture no longer calls tested nothing.
+    d.user_idle_ms = kw.get("idle", lambda: 60000)
+    d._address_bar_url = kw.get("url", lambda spec: "")
+    # Real shapes only: _window_rect returns a tuple, _address_bar_url
+    # returns "", and the mask scan returns rectangles as tuples. Each
+    # of these stubs used to return a shape the real function cannot
+    # produce, and each hid a defect behind it.
+    d._capture_mask_rects = kw.get(
+        "mask", lambda spec, hwnd: [(10, 10, 60, 30)]
+        if kw.get("snap") else [])
+    d._capture_bookend = kw.get("bookend", lambda *a, **k: None)
+    d._window_rect = kw.get("rect", lambda h: (0, 0, 120, 80))
+    d._CAPTURE_LAST.clear()
+
+
+try:
+    d.CAPTURE_FLAG = False
+    _wire_capture()
+    _r_off = d.capture({"window": "Notepad"})
+    check("G12 capture is refused while the flag is off",
+          _r_off.get("ok") is False and "disabled" in str(_r_off.get("error")),
+          _r_off.get("error"))
+
+    d.CAPTURE_FLAG = True
+    _wire_capture()
+    _r_deny = d.capture({"window": "Notepad"})
+    check("G11 a clean capture succeeds and carries a hash, not a path",
+          _r_deny.get("ok") is True and _r_deny.get("bytes", 0) > 0
+          and len(_r_deny.get("sha256", "")) == 64
+          and "file" not in _r_deny and "path" not in _r_deny
+          and _r_deny.get("process_class") == "notepad.exe", _r_deny.get("bytes"))
+    check("G11 the returned image is real PNG bytes",
+          base64.b64decode(_r_deny["data_b64"])[:8] == b"\x89PNG\r\n\x1a\n")
+
+    _wire_capture(denied=lambda t, u: "refused: denylisted window title")
+    _r_dl = d.capture({"window": "Notepad"})
+    check("G11 a denylisted title is refused before any capture",
+          _r_dl.get("ok") is False and "denylist" in str(_r_dl.get("error")),
+          _r_dl.get("error"))
+
+    _wire_capture(elev=lambda h: (True, "process_unreadable"))
+    _r_el = d.capture({"window": "Notepad"})
+    check("G11 an elevated or unreadable target is refused",
+          _r_el.get("ok") is False and "process_unreadable" in str(_r_el.get("error")),
+          _r_el.get("error"))
+
+    _wire_capture(aff=lambda h: (False, "display_affinity_set"))
+    _r_aff = d.capture({"window": "Notepad"})
+    check("G11 a window with display affinity set is refused",
+          _r_aff.get("ok") is False and "affinity" in str(_r_aff.get("error")),
+          _r_aff.get("error"))
+
+    _wire_capture(modal=lambda h: {"hwnd": 9, "redacted": True,
+                                   "class": "Dialog", "title_redacted": None,
+                                   "_title_sha256": "x"})
+    _r_mod = d.capture({"window": "Notepad"})
+    check("G11 a modal over the target refuses the capture",
+          _r_mod.get("ok") is False and "blocked_by_modal" in str(_r_mod.get("error")),
+          _r_mod.get("error"))
+
+    _wire_capture(epoch=lambda h: "ep_abcd_000009")
+    _r_ep = d.capture({"window": "Notepad", "expected_epoch": "ep_abcd_000001"})
+    check("G11 a stale expected_epoch refuses the capture",
+          _r_ep.get("ok") is False and _r_ep.get("reason") == "stale_snapshot",
+          _r_ep.get("reason"))
+
+    _wire_capture(latch=lambda: {"ok": False, "error": "not_sent",
+                                 "reason": "emergency_stop"})
+    _r_stop = d.capture({"window": "Notepad"})
+    check("G12 the emergency stop refuses capture",
+          _r_stop.get("ok") is False and _r_stop.get("reason") == "emergency_stop",
+          _r_stop.get("reason"))
+
+    _wire_capture(pw=lambda h: (None, "capture_unsupported",
+                                "printwindow failed"))
+    _r_pw = d.capture({"window": "Notepad"})
+    check("G10 a failed PrintWindow refuses with zero bytes, no fallback",
+          _r_pw.get("ok") is False
+          and "capture_unsupported" in str(_r_pw.get("error"))
+          and "data_b64" not in _r_pw, _r_pw.get("error"))
+
+    _sent = _PILImage.new("RGB", (100, 60), (200, 30, 30))
+    _sent_draw = _PILDraw.Draw(_sent)
+    for _y in range(0, 12):
+        for _x in range(0, 100):
+            _sent_draw.point((_x, _y),
+                             fill=((0x01, 0xFE, 0x02) if (_x + _y) % 2
+                                   else (0xFE, 0x01, 0xFD)))
+    _wire_capture(pw=lambda h: (_sent, None, None))
+    _r_sent = d.capture({"window": "Notepad"})
+    check("G10 an unpainted sentinel frame is refused, not masked over",
+          _r_sent.get("ok") is False
+          and "unpainted sentinel" in str(_r_sent.get("error"))
+          and "data_b64" not in _r_sent, _r_sent.get("error"))
+
+    _wire_capture(pw=lambda h: (_PILImage.new("RGB", (100, 60), (0, 0, 0)),
+                                None, None))
+    _r_blank = d.capture({"window": "Notepad"})
+    check("G10 a black frame is refused as capture_unsupported, 0 bytes",
+          _r_blank.get("ok") is False
+          and "blank" in str(_r_blank.get("error"))
+          and "data_b64" not in _r_blank, _r_blank.get("error"))
+
+    _wire_capture(snap=True, mask=lambda spec, hwnd: [(10, 10, 60, 30)])
+    _r_mask = d.capture({"window": "Notepad"})
+    _masked_px = _PILImage.open(
+        io.BytesIO(base64.b64decode(_r_mask["data_b64"]))).convert("RGB")
+    check("G11 a password control is painted out before the image leaves",
+          _r_mask.get("ok") is True
+          and _r_mask.get("mask_count") == 1
+          and _masked_px.getpixel((20, 20)) == (0, 0, 0),
+          (_r_mask.get("mask_count"),
+           _masked_px.getpixel((20, 20))))
+
+    _wire_capture(pw=lambda h: (_good_image(4000, 3000), None, None))
+    _r_big = d.capture({"window": "Notepad"})
+    check("G12 an oversized capture is downscaled, not refused",
+          _r_big.get("ok") is True
+          and max(_r_big["width"], _r_big["height"]) <= d.CAPTURE_MAX_DIM
+          and _r_big["bytes"] <= d.CAPTURE_RAW_MAX_BYTES,
+          _r_big.get("width"))
+
+    _wire_capture(idle=lambda: 1000)
+    _r_hum = d.capture({"window": "Notepad"})
+    check("G11 a human at the keyboard blocks the capture by default",
+          _r_hum.get("ok") is False
+          and "human_active_yield" in str(_r_hum.get("error")),
+          _r_hum.get("error"))
+
+    _wire_capture()
+    _r_crop = d.capture({"window": "Notepad",
+                         "crop": [0, 0, 100000, 10]})
+    check("G11 a crop outside the window is refused, not clamped",
+          _r_crop.get("ok") is False
+          and _r_crop.get("error") == "invalid_crop", _r_crop.get("error"))
+
+    _wire_capture(bookend=lambda *a, **k: "capture_unstable")
+    _r_drift = d.capture({"window": "Notepad"})
+    check("G11 a frame that drifts after capture is discarded",
+          _r_drift.get("ok") is False
+          and _r_drift.get("error") == "capture_unstable"
+          and "data_b64" not in _r_drift, _r_drift.get("error"))
+
+    # Gate order: when several gates would refuse, the earliest in the
+    # documented order must be the one that answers.
+    d.CAPTURE_FLAG = False
+    _wire_capture(latch=lambda: {"ok": False, "error": "not_sent",
+                                 "reason": "emergency_stop"})
+    check("G12 order: the flag is checked before the stop latch",
+          "disabled" in str(d.capture({"window": "Notepad"}).get("error")))
+    d.CAPTURE_FLAG = True
+    _wire_capture(latch=lambda: {"ok": False, "error": "not_sent",
+                                 "reason": "emergency_stop"},
+                  idle=lambda: 1000)
+    check("G12 order: the stop latch is checked before human_active",
+          d.capture({"window": "Notepad"}).get("reason")
+          == "emergency_stop")
+    _wire_capture(idle=lambda: 1000, denied=lambda t, u: "denylisted")
+    check("G12 order: human_active is checked before the denylist",
+          "human_active_yield" in str(d.capture({"window": "Notepad"})
+                                      .get("error")))
+    _wire_capture(denied=lambda t, u: "refused: denylisted window title",
+                  elev=lambda h: (True, "process_unreadable"))
+    check("G12 order: the denylist is checked before elevation",
+          "denylist" in str(d.capture({"window": "Notepad"}).get("error")))
+    _wire_capture(elev=lambda h: (True, "process_unreadable"),
+                  aff=lambda h: (False, "display_affinity_set"))
+    check("G12 order: elevation is checked before affinity",
+          "process_unreadable" in str(d.capture({"window": "Notepad"})
+                                      .get("error")))
+    _wire_capture(aff=lambda h: (False, "display_affinity_set"),
+                  modal=lambda h: {"hwnd": 9})
+    check("G12 order: affinity is checked before the modal",
+          "affinity" in str(d.capture({"window": "Notepad"}).get("error")))
+    _wire_capture(modal=lambda h: {"hwnd": 9},
+                  epoch=lambda h: "ep_abcd_000009")
+    check("G12 order: the modal is checked before the epoch",
+          "blocked_by_modal" in str(d.capture({"window": "Notepad",
+                                               "expected_epoch":
+                                               "ep_abcd_000001"})
+                                    .get("error")))
+
+    # Tier 2: an editable control whose label names a secret is masked,
+    # in English and in Arabic, and a button that merely says "Password"
+    # is not treated as a field.
+    class _FakeInfo:
+        def __init__(self, ctype, name="", aid="", help_text=""):
+            self.control_type = ctype
+            self.name = name
+            self.automation_id = aid
+            self.help_text = help_text
+    class _FakeCtrl:
+        def __init__(self, ctype, name="", aid="", help_text="", text=""):
+            self.element_info = _FakeInfo(ctype, name, aid, help_text)
+            self._text = text
+        def window_text(self):
+            return self._text
+    check("G11 an edit labelled CVV is sensitive",
+          d._is_sensitive_control(_FakeCtrl("Edit", name="CVV")) is True)
+    check("G11 an edit labelled in Arabic for password is sensitive",
+          d._is_sensitive_control(
+              _FakeCtrl("Edit", name="\u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631")) is True)
+    check("G11 an API key field found by automation id is sensitive",
+          d._is_sensitive_control(
+              _FakeCtrl("Edit", aid="apiKeyField")) is True)
+    check("G11 a button labelled Password is not a sensitive field",
+          d._is_sensitive_control(_FakeCtrl("Button", name="Password"))
+          is False)
+    check("G11 an ordinary edit is not sensitive",
+          d._is_sensitive_control(_FakeCtrl("Edit", name="Search")) is False)
+
+    _wire_capture(snap=True,
+                  mask=lambda spec, hwnd: [(10, 10, 60, 30),
+                                           (10, 40, 60, 60)])
+    _r_t2 = d.capture({"window": "Notepad"})
+    check("G11 both tiers are painted out and counted",
+          _r_t2.get("ok") is True and _r_t2.get("mask_count") == 2,
+          _r_t2.get("mask_count"))
+
+    # --- mask scan: the rectangle contract, the origin, the worker ---
+    # The scan reduces to rectangles and _capture_mask takes rectangles.
+    # These tests exist because the pair used to disagree: the scan
+    # handed out tuples, _capture_mask wanted dicts, the AttributeError
+    # became a count of 0, and every capture reported masking while
+    # returning the frame unmasked.
+    _nodes_from_walk = [{"index": 0, "title": "[password]",
+                         "sensitive": True, "rect": [10, 10, 60, 30]},
+                        {"index": 1, "title": "Search",
+                         "sensitive": False, "rect": [0, 0, 5, 5]}]
+    _reduced = d._capture_mask_rects_cached(_nodes_from_walk)
+    check("G11 a walk's nodes reduce to the sensitive rectangles only",
+          _reduced == [(10, 10, 60, 30)], _reduced)
+    _im_rc = _PILImage.new("RGB", (120, 80), (200, 30, 30))
+    check("G11 the reduced rectangles are what _capture_mask paints",
+          d._capture_mask(_im_rc, _reduced) == 1
+          and _im_rc.getpixel((20, 20)) == (0, 0, 0),
+          _im_rc.getpixel((20, 20)))
+    # A window away from 0,0: the box moves by -origin, or the mask
+    # lands somewhere else on the frame.
+    _im_off = _PILImage.new("RGB", (120, 80), (200, 30, 30))
+    _n_off = d._capture_mask(_im_off, [(110, 60, 160, 80)], origin=(100, 50))
+    check("G11 mask boxes are moved into frame coordinates",
+          _n_off == 1 and _im_off.getpixel((20, 20)) == (0, 0, 0)
+          and _im_off.getpixel((115, 70)) == (200, 30, 30),
+          (_n_off, _im_off.getpixel((115, 70))))
+    # The bookend re-validates with rectangles. It used to crash on them
+    # (dict access on a tuple) inside a real capture.
+    _wire_capture(snap=True)
+    # _wire_capture stubs _capture_bookend, so these call the real one.
+    check("G11 the bookend compares rectangle lists without crashing",
+          _orig_bookend_c(object(), 4242, [0, 0, 120, 80],
+                          "ep_abcd_000001", [(10, 10, 60, 30)]) is None,
+          _orig_bookend_c(object(), 4242, [0, 0, 120, 80],
+                          "ep_abcd_000001", [(10, 10, 60, 30)]))
+    _orig_scan_c = d._capture_mask_scan
+    d._capture_mask_scan = lambda w, h, epoch=None: (None, "worker_timeout", None)
+    check("G11 a bookend scan that could not look is drift, not a pass",
+          _orig_bookend_c(object(), 4242, [0, 0, 120, 80],
+                          "ep_abcd_000001", [(10, 10, 60, 30)])
+          == "capture_unstable",
+          _orig_bookend_c(object(), 4242, [0, 0, 120, 80],
+                          "ep_abcd_000001", [(10, 10, 60, 30)]))
+    d._capture_mask_scan = _orig_scan_c
+
+    # Worker path: the scan runs in the UIA worker, and the receipt says
+    # so. A fake worker stands in for the process.
+    class _FakeWorker:
+        def __init__(self, out, status="ok"):
+            self.out, self.status, self.calls = out, status, []
+        def call(self, op, body):
+            self.calls.append((op, body))
+            return (self.out, self.status)
+    _orig_uia_flag = d.UIA_WORKER_ENABLED
+    _orig_uia_obj = d._UIA[0]
+    try:
+        d.UIA_WORKER_ENABLED = True
+        _fw = _FakeWorker({"ok": True, "rects": [[10, 10, 60, 30]],
+                           "count": 1, "hwnd": 4242,
+                           "window_epoch": "ep_abcd_000001"})
+        d._UIA[0] = _fw
+        _wire_capture(snap=True)
+        _r_w = d.capture({"window": "Notepad"})
+        check("G11 with the worker on the mask scan runs there",
+              _r_w.get("ok") is True and _r_w.get("mask_scan") == "worker"
+              and _r_w.get("mask_count") == 1
+              and _fw.calls and _fw.calls[0][0] == d.CAPTURE_MASK_OP
+              and _fw.calls[0][1].get("window") == "Notepad"
+              and _fw.calls[0][1].get("hwnd") == 4242,
+              (_r_w.get("mask_scan"), _fw.calls[:1]))
+
+        d._UIA[0] = _FakeWorker({"ok": False, "error": "mask_scan_incomplete",
+                                 "reason": "budget_exceeded"}, "timeout")
+        _wire_capture(snap=True)
+        _r_wf = d.capture({"window": "Notepad"})
+        check("G11 a worker scan that fails refuses the capture",
+              _r_wf.get("ok") is False
+              and "mask_scan_incomplete" in str(_r_wf.get("error"))
+              and "data_b64" not in _r_wf, _r_wf.get("error"))
+
+        d._UIA[0] = _FakeWorker({"ok": True, "rects": [], "count": 0,
+                                 "hwnd": 9999,
+                                 "window_epoch": "ep_abcd_000001"})
+        _wire_capture(snap=True)
+        _r_wm = d.capture({"window": "Notepad"})
+        check("G11 a worker scan of a different window is refused",
+              _r_wm.get("ok") is False
+              and "mask_scan_incomplete" in str(_r_wm.get("error")),
+              _r_wm.get("error"))
+    finally:
+        d.UIA_WORKER_ENABLED = _orig_uia_flag
+        d._UIA[0] = _orig_uia_obj
+
+    _wire_capture(snap=True)
+    _r_ip = d.capture({"window": "Notepad"})
+    check("G11 with the worker off the scan is in-process and says so",
+          _r_ip.get("ok") is True and _r_ip.get("mask_scan") == "inproc",
+          _r_ip.get("mask_scan"))
+
+    # The worker op itself: rectangles out, nothing else.
+    d._capture_mask_rects = lambda spec, hwnd: [(1, 2, 3, 4)]
+    _op = d._capture_mask_scan_op({"window": "Notepad", "hwnd": 4242})
+    check("G11 the worker scan returns rectangles and no control data",
+          _op.get("ok") is True and _op.get("rects") == [[1, 2, 3, 4]]
+          and set(_op) == {"ok", "rects", "count", "hwnd",
+                           "window_epoch"}, _op)
+    _op_mm = d._capture_mask_scan_op({"window": "Notepad", "hwnd": 7})
+    check("G11 the worker scan refuses a handle it did not resolve",
+          _op_mm.get("ok") is False
+          and _op_mm.get("reason") == "window_mismatch", _op_mm)
+    _op_wn = d._capture_mask_scan_op({"hwnd": 4242})
+    check("G11 the worker scan refuses a request with no window name",
+          _op_wn.get("ok") is False
+          and _op_wn.get("error") == "mask_scan_incomplete", _op_wn)
+    d._capture_mask_rects = _orig_maskrects_c
+
+    _wire_capture()
+    _first = d.capture({"window": "Notepad"})
+    _second = d.capture({"window": "Notepad"})
+    check("G12 a second capture inside the cooldown is refused",
+          _first.get("ok") is True and _second.get("ok") is False
+          and "cooldown" in str(_second.get("error")), _second.get("error"))
+
+    # --- Sam's P1 list, one test per defect ---------------------------
+    # P1-1: the modal gate takes a handle. Handed the UIA spec it said
+    # "no modal" without looking, so a credential dialog over the target
+    # never refused.
+    _seen_modal = {}
+    def _modal_spy(arg):
+        _seen_modal["arg"] = arg
+        return None
+    _wire_capture(modal=_modal_spy)
+    d.capture({"window": "Notepad"})
+    check("G11 the modal gate is asked about the window handle",
+          _seen_modal.get("arg") == 4242
+          and isinstance(_seen_modal.get("arg"), int), _seen_modal.get("arg"))
+    _wire_capture(modal=lambda h: {"hwnd": h, "class": "x", "process": "y"})
+    _r_mod = d.capture({"window": "Notepad"})
+    check("G11 a modal over the target refuses the capture",
+          _r_mod.get("ok") is False
+          and "blocked_by_modal" in str(_r_mod.get("error")),
+          _r_mod.get("error"))
+
+    # P1-2: _window_rect returns a tuple on Windows. Compared against a
+    # list, every capture ended capture_unstable.
+    _wire_capture(snap=True)
+    check("G11 the bookend compares window rects as tuples",
+          _orig_bookend_c(object(), 4242, [0, 0, 120, 80],
+                          "ep_abcd_000001", [(10, 10, 60, 30)]) is None,
+          _orig_bookend_c(object(), 4242, [0, 0, 120, 80],
+                          "ep_abcd_000001", [(10, 10, 60, 30)]))
+
+    # P1-3: the sentinel. COLORREF is BGR, the brush lives in gdi32, and
+    # a pre-fill that failed used to be logged while the capture went on.
+    _ref = d._capture_sentinel_colorref()
+    _r0 = (d.CAPTURE_SENTINEL_A >> 16) & 0xFF
+    _g0 = (d.CAPTURE_SENTINEL_A >> 8) & 0xFF
+    _b0 = d.CAPTURE_SENTINEL_A & 0xFF
+    check("G11 the sentinel brush colour is converted to COLORREF",
+          _ref == (_r0 | (_g0 << 8) | (_b0 << 16))
+          and _ref != d.CAPTURE_SENTINEL_A, _ref)
+    class _FakeGdi:
+        def __init__(self):
+            self.calls = []
+        def CreateSolidBrush(self, col):
+            self.calls.append(int(col))
+            return 123
+        def DeleteObject(self, h):
+            self.calls.append(("del", h))
+            return 1
+    _gdi = _FakeGdi()
+    _brush = d._capture_sentinel_brush(_gdi, 10, 20)
+    check("G11 the brush is created on gdi32 with the converted colour",
+          _brush is not None and _gdi.calls == [_ref]
+          and _brush[1].right == 10 and _brush[1].bottom == 20,
+          _gdi.calls)
+
+    # P1-3 again: FillRect is (hdc, rect, brush). A source-string check
+    # let the swapped order through twice, so this pins the call itself.
+    class _FakeUser32:
+        def __init__(self):
+            self.calls = []
+        def FillRect(self, hdc, rect, brush):
+            self.calls.append((hdc, type(rect).__name__, brush))
+            return 1
+    _u32 = _FakeUser32()
+    _gdi2 = _FakeGdi()
+    _filled = d._capture_sentinel_fill(_u32, _gdi2, 77, 10, 20)
+    check("G11 the sentinel fill passes (hdc, rect, brush) in that order",
+          _filled is True and len(_u32.calls) == 1
+          and _u32.calls[0][0] == 77
+          and _u32.calls[0][1] == "CArgObject"
+          and _u32.calls[0][2] == 123
+          and ("del", 123) in _gdi2.calls, _u32.calls)
+    class _FailUser32(_FakeUser32):
+        def FillRect(self, hdc, rect, brush):
+            return 0
+    check("G11 a fill that fails returns False",
+          d._capture_sentinel_fill(_FailUser32(), _FakeGdi(), 1, 4, 4)
+          is False)
+
+    # P1-7: blank is about coverage, not darkness. A white page with
+    # black text is a document window, not an empty one.
+    _white = _PILImage.new("RGB", (200, 120), (255, 255, 255))
+    _PILDraw.Draw(_white).rectangle([10, 10, 120, 14], fill=(0, 0, 0))
+    check("G11 a white page with black text is not a blank frame",
+          d._capture_blank(_white) is False)
+    check("G11 a single-colour frame is blank",
+          d._capture_blank(_PILImage.new("RGB", (120, 80), (0, 0, 0)))
+          is True)
+    _flat = _PILImage.new("RGB", (400, 300), (255, 255, 255))
+    _PILDraw.Draw(_flat).rectangle([0, 0, 399, 0], fill=(200, 200, 200))
+    check("G11 a flat frame with one band of another colour is blank",
+          d._capture_blank(_flat) is True)
+
+    # P1-8: the URL denylist runs through the real _denied, in the gate
+    # and again in the bookend, not through a stub that says "denied".
+    _wire_capture(url=lambda spec: "https://accounts.google.com/signin")
+    d._denied = _orig_denied_c
+    _r_url = d.capture({"window": "Notepad"})
+    check("G11 a denylisted address-bar URL refuses the capture",
+          _r_url.get("ok") is False
+          and "denylisted URL" in str(_r_url.get("error")), _r_url.get("error"))
+    _wire_capture(snap=True, url=lambda spec: "https://accounts.google.com/signin")
+    d._denied = _orig_denied_c
+    check("G11 the bookend re-checks the URL denylist",
+          _orig_bookend_c(object(), 4242, [0, 0, 120, 80],
+                          "ep_abcd_000001", [(10, 10, 60, 30)])
+          == "capture_unstable")
+
+    # human_active is agent-aware: the driver's own input must not read as
+    # a person, or drive-then-capture is impossible. These pin the four
+    # cases, including the one that failed live on Windows.
+    _orig_agent_mono = d._LAST_AGENT_VERB[0]
+    _wire_capture(idle=lambda: 500)
+    d._LAST_AGENT_VERB[0] = _time.time()
+    check("G11 the driver's own recent input does not read as a person",
+          d._capture_human_active() is False)
+    d._LAST_AGENT_VERB[0] = _time.time() - 30
+    check("G11 a person who typed after our last verb still yields",
+          d._capture_human_active() is True)
+    d._LAST_AGENT_VERB[0] = 0.0
+    check("G11 with no agent verb on record recent input is a person",
+          d._capture_human_active() is True)
+    _wire_capture(idle=lambda: 60000)
+    check("G11 a quiet machine captures",
+          d._capture_human_active() is False)
+    d._LAST_AGENT_VERB[0] = _orig_agent_mono
+    _r_drive = None
+
+    # The cooldown is stamped at the END of a capture, on every path,
+    # including a refusal: stamped at the start, a two-second window
+    # against a three-second capture never fired in the live run.
+    _wire_capture(snap=True)
+    d._CAPTURE_LAST.clear()
+    _r_c1 = d.capture({"window": "Notepad"})
+    _stamped_after_ok = d._CAPTURE_LAST.get("unknown", 0) > 0
+    _r_c2 = d.capture({"window": "Notepad"})
+    check("G12 the cooldown is stamped when the capture ends",
+          _r_c1.get("ok") is True and _stamped_after_ok
+          and _r_c2.get("ok") is False
+          and "cooldown" in str(_r_c2.get("error")),
+          (_stamped_after_ok, _r_c2.get("error")))
+    d._CAPTURE_LAST.clear()
+    _r_c3 = d.capture({"window": "Notepad", "crop": [-5, -5, 10, 10]})
+    check("G12 a refused capture also stamps the cooldown",
+          _r_c3.get("ok") is False
+          and d._CAPTURE_LAST.get("unknown", 0) > 0, _r_c3.get("error"))
+
+    # P2: an idle probe that cannot answer is a refusal, not a pass.
+    _wire_capture(idle=lambda: None)
+    _r_idle = d.capture({"window": "Notepad"})
+    check("G11 an unreadable idle probe yields instead of capturing",
+          _r_idle.get("ok") is False
+          and "human_active_yield" in str(_r_idle.get("error")),
+          _r_idle.get("error"))
+
+    # P1-8: the elevation probe must refuse a same-user elevated target.
+    class _K32:
+        def __init__(self, opens=True, elevated=False, denied=False):
+            self.args = []
+            self.opens, self.elevated, self.denied = opens, elevated, denied
+        def OpenProcess(self, access, inherit, pid):
+            self.args.append(access)
+            if self.denied:
+                return 0
+            return 99 if self.opens else 0
+        def CloseHandle(self, h):
+            return 1
+    class _Adv:
+        def __init__(self, elevated):
+            self.elevated = elevated
+        def OpenProcessToken(self, h, access, out):
+            out._obj.value = 55
+            return 1
+        def GetTokenInformation(self, tok, cls, info, size, need):
+            info._obj.value = 1 if self.elevated else 0
+            need._obj.value = size
+            return 1
+    class _U32El:
+        def GetWindowThreadProcessId(self, hwnd, byref_pid):
+            byref_pid._obj.value = 4242
+            return 1
+    _orig_el = _orig_elev_c
+    class _W:
+        def __init__(self, k32, adv):
+            self.kernel32, self.advapi32 = k32, adv
+            self.user32 = _U32El()
+    _orig_windll = getattr(d, "ctypes", None)
+    import ctypes as _ct
+    class _Windll:
+        def __init__(self, k32, adv):
+            self.kernel32, self.advapi32 = k32, adv
+            self.user32 = _U32El()
+    _k32_denied = _K32(denied=True)
+    _had_windll = hasattr(_ct, "windll")
+    _saved_windll = getattr(_ct, "windll", None)
+    try:
+        _ct.windll = _Windll(_k32_denied, _Adv(False))
+        _el_denied = _orig_el(4242)
+        _ct.windll = _Windll(_K32(), _Adv(True))
+        _el_high = _orig_el(4242)
+        _ct.windll = _Windll(_K32(), _Adv(False))
+        _el_med = _orig_el(4242)
+    finally:
+        if _had_windll:
+            _ct.windll = _saved_windll
+        else:
+            del _ct.windll
+    check("G11 the elevation probe asks for PROCESS_QUERY_INFORMATION",
+          _k32_denied.args and _k32_denied.args[0] == 0x0400, _k32_denied.args)
+    check("G11 a target this caller cannot open is refused",
+          _el_denied[0] is True, _el_denied)
+    check("G11 a same-user elevated target is refused",
+          _el_high[0] is True and _el_high[1] == "process_elevated", _el_high)
+    check("G11 a medium-integrity target passes",
+          _el_med[0] is False, _el_med)
+
+    # P1-8: a cloaked or hung window is refused by name.
+    class _Dwm:
+        def __init__(self, hr, cloaked):
+            self.hr, self.cloaked = hr, cloaked
+        def DwmGetWindowAttribute(self, hwnd, attr, out, size):
+            out._obj.value = self.cloaked
+            return self.hr
+    class _U32C:
+        def __init__(self, hung=False):
+            self.hung = hung
+        def IsHungAppWindow(self, hwnd):
+            return 1 if self.hung else 0
+    class _Windll2:
+        def __init__(self, dwm, u32):
+            self.dwmapi, self.user32 = dwm, u32
+    _orig_cloak = d._capture_cloaked
+    try:
+        _ct.windll = _Windll2(_Dwm(0, 1), _U32C(False))
+        _c_cloaked = _orig_cloak(4242)
+        _ct.windll = _Windll2(_Dwm(0, 0), _U32C(True))
+        _c_hung = _orig_cloak(4242)
+        _ct.windll = _Windll2(_Dwm(0, 0), _U32C(False))
+        _c_ok = _orig_cloak(4242)
+    finally:
+        if _had_windll:
+            _ct.windll = _saved_windll
+        else:
+            del _ct.windll
+    check("G11 a cloaked window is refused as window_cloaked",
+          _c_cloaked == "window_cloaked", _c_cloaked)
+    check("G11 a hung window is refused as window_hung",
+          _c_hung == "window_hung", _c_hung)
+    check("G11 an ordinary window passes the cloak check", _c_ok is None, _c_ok)
+    _wire_capture()
+    d._capture_cloaked = lambda h: "window_cloaked"
+    _r_cloak = d.capture({"window": "Notepad"})
+    d._capture_cloaked = _orig_cloak
+    check("G11 a cloaked window refuses the capture",
+          _r_cloak.get("ok") is False
+          and "window_cloaked" in str(_r_cloak.get("error")),
+          _r_cloak.get("error"))
+
+    # P1-4: a scan that could not look is not an empty scan.
+    _scan_fn = _orig_maskrects_c
+    class _BrokenSpec:
+        def descendants(self):
+            class _C:
+                @property
+                def element_info(self):
+                    raise RuntimeError("control gone")
+            return iter([_C()])
+    check("G11 an unreadable control makes the scan incomplete, not empty",
+          _scan_fn(_BrokenSpec(), 4242) is None)
+    class _OneSpec:
+        def descendants(self):
+            class _C:
+                def window_text(self):
+                    return ""
+            return iter([_C()])
+    check("G11 a truncated scan is incomplete while /controls stays tolerant",
+          d._walk_controls(_OneSpec(), 4242, 0, False,
+                           strict=True)[0] is None
+          and d._walk_controls(_OneSpec(), 4242, 0, False)[0] == [])
+
+    # P1-5: a mask that did not happen must not come back as a frame.
+    _im_mal = _PILImage.new("RGB", (120, 80), (200, 30, 30))
+    check("G11 a malformed mask rectangle refuses the frame",
+          d._capture_mask(_im_mal, [(1, 2, 3)]) is None)
+    check("G11 a mask rectangle outside the frame refuses it",
+          d._capture_mask(_im_mal, [(500, 500, 600, 600)]) is None)
+    _orig_maskf = d._capture_mask
+    d._capture_mask = lambda im, rects, origin=(0, 0): None
+    _wire_capture(snap=True)
+    _r_mf = d.capture({"window": "Notepad"})
+    check("G11 a mask that could not paint refuses the capture",
+          _r_mf.get("ok") is False and "mask_failed" in str(_r_mf.get("error"))
+          and "data_b64" not in _r_mf, _r_mf.get("error"))
+    d._capture_mask = _orig_maskf
+
+    # P1-6: the in-process scan must check it got the window it asked for.
+    _wire_capture(snap=True)
+    _hwnds = iter([4242, 9999, 9999, 9999])
+    d._window_hwnd = lambda spec: next(_hwnds, 9999)
+    _r_mm2 = d.capture({"window": "Notepad"})
+    check("G11 the in-process scan refuses a different window of the same title",
+          _r_mm2.get("ok") is False
+          and "window_mismatch" in str(_r_mm2.get("error")),
+          _r_mm2.get("error"))
+
+    # P1-5 again, on the worker route: a count, a shape or an epoch that
+    # does not match the scan is a refusal, not data.
+    _orig_uia_flag2 = d.UIA_WORKER_ENABLED
+    _orig_uia_obj2 = d._UIA[0]
+    try:
+        d.UIA_WORKER_ENABLED = True
+        for _case, _out, _want in (
+                ("count", {"ok": True, "rects": [[1, 2, 3, 4]], "count": 2,
+                           "hwnd": 4242, "window_epoch": "ep_abcd_000001"},
+                 "worker_count_mismatch"),
+                ("shape", {"ok": True, "rects": [[1, 2, 3]], "count": 1,
+                           "hwnd": 4242, "window_epoch": "ep_abcd_000001"},
+                 "worker_rect_shape"),
+                ("shape2", {"ok": True, "rects": [1, 2, 3, 4], "count": 1,
+                            "hwnd": 4242, "window_epoch": "ep_abcd_000001"},
+                 "worker_count_mismatch")):
+            d._UIA[0] = _FakeWorker(_out)
+            _wire_capture(snap=True)
+            _r_v = d.capture({"window": "Notepad"})
+            check("G11 a worker scan answer that does not add up is refused (%s)"
+                  % _case,
+                  _r_v.get("ok") is False and _want in str(_r_v.get("error")),
+                  _r_v.get("error"))
+    finally:
+        d.UIA_WORKER_ENABLED = _orig_uia_flag2
+        d._UIA[0] = _orig_uia_obj2
+
+    # The worker mints its own epoch, so the parent cannot compare it
+    # with its own. The two scans of one capture are compared instead,
+    # and a worker whose epoch moved between them is drift.
+    _orig_scan_b = d._capture_mask_scan
+    d._capture_mask_scan = lambda w, h, epoch=None: (
+        [(10, 10, 60, 30)], "worker", "ep_worker_2")
+    _wire_capture(snap=True)
+    check("G11 two worker scans whose epoch moved are drift",
+          _orig_bookend_c(object(), 4242, [0, 0, 120, 80],
+                          "ep_abcd_000001", [(10, 10, 60, 30)],
+                          scan_epoch="ep_worker_1") == "capture_unstable")
+    d._capture_mask_scan = lambda w, h, epoch=None: (
+        [(10, 10, 60, 30)], "worker", "ep_worker_1")
+    check("G11 two worker scans in the same worker epoch agree",
+          _orig_bookend_c(object(), 4242, [0, 0, 120, 80],
+                          "ep_abcd_000001", [(10, 10, 60, 30)],
+                          scan_epoch="ep_worker_1") is None)
+    d._capture_mask_scan = _orig_scan_b
+
+    # P2: the cooldown key is the header caller, never a body field.
+    _orig_ctx_caller = getattr(d._CTX, "caller", None)
+    try:
+        d._CTX.caller = "caller-a"
+        _wire_capture(snap=True)
+        _a1 = d.capture({"window": "Notepad", "_caller": "x"})
+        _a2 = d.capture({"window": "Notepad", "_caller": "y"})
+        check("G12 a body caller field cannot skip the cooldown",
+              _a1.get("ok") is True and _a2.get("ok") is False
+              and "cooldown" in str(_a2.get("error")), _a2.get("error"))
+        d._CTX.caller = "caller-b"
+        _a3 = d.capture({"window": "Notepad"})
+        check("G12 a different header caller is a different cooldown key",
+              _a3.get("ok") is True, _a3.get("error"))
+    finally:
+        d._CTX.caller = _orig_ctx_caller
+
+    # P2: the receipt reports the size actually sent.
+    _noise = _PILImage.effect_noise((1200, 1200), 20).convert("RGB")
+    _wire_capture(pw=lambda h: (_noise, None, None))
+    _r_sd = d.capture({"window": "Notepad"})
+    _sd_bytes = base64.b64decode(_r_sd["data_b64"]) if _r_sd.get("ok") else b""
+    _im_sd = _PILImage.open(io.BytesIO(_sd_bytes)) if _sd_bytes else None
+    check("G12 after a step-down the receipt reports what it sent",
+          _r_sd.get("ok") is True and _im_sd is not None
+          and (_r_sd["width"], _r_sd["height"]) == _im_sd.size
+          and _r_sd["bytes"] == len(_sd_bytes)
+          and _r_sd["bytes"] <= d.CAPTURE_RAW_MAX_BYTES
+          and max(_im_sd.size) <= d.CAPTURE_STEPDOWN_DIM,
+          (_r_sd.get("width"), _r_sd.get("height"),
+           _im_sd.size if _im_sd else None))
+
+    _src_cap = open(os.path.join(os.path.dirname(__file__), "..",
+                                 "driver", "driver.py"),
+                    encoding="utf-8").read()
+    _cap_block = _src_cap.split("def _capture_printwindow(")[1].split(
+        "def _capture_mask(")[0]
+    check("G10 there is no BitBlt call in the capture code",
+          "BitBlt(" not in _cap_block
+          and "PW_RENDERFULLCONTENT" in _cap_block)
+    check("G12 capture never writes a file",
+          ".save(" not in _cap_block and "mkstemp" not in _cap_block
+          and "open(" not in _cap_block)
+    _fill_block = _src_cap.split("def _capture_sentinel_fill(")[1].split(
+        "def _capture_printwindow(")[0]
+    _pw_block = _src_cap.split("def _capture_printwindow(")[1].split(
+        "def _capture_mask(")[0]
+    check("G11 a pre-fill that fails refuses the frame instead of going on",
+          "sentinel pre-fill failed" in _pw_block
+          and "if not filled:" in _pw_block
+          and "FillRect(hdc, ctypes.byref(rect), hbrush)" in _fill_block
+          and "DeleteObject(hbrush)" in _fill_block)
+finally:
+    d.CAPTURE_FLAG = _orig_flag
+    d.find_window_spec = _orig_find_c
+    d._window_hwnd = _orig_hwnd_c
+    d._hwnd_alive = _orig_alive_c
+    d._spec_title = _orig_title_c
+    d._denied = _orig_denied_c
+    d._capture_affinity = _orig_aff_c
+    d._capture_elevated = _orig_elev_c
+    d._capture_printwindow = _orig_pw_c
+    d._modal_state = _orig_modal_c
+    d._epoch_current = _orig_epoch_c
+    d._take_snapshot = _orig_snap_c
+    d._proc_identity = _orig_ident_c
+    d._stop_refusal = _orig_stop_c
+    d._human_active_now = _orig_human_c
+    d.user_idle_ms = _orig_idle_c
+    d._address_bar_url = _orig_url_c
+    d._capture_mask_rects = _orig_maskrects_c
+    d._capture_bookend = _orig_bookend_c
+    d._window_rect = _orig_rect_c
+    d._CAPTURE_LAST.clear()
 
 if __name__ == "__main__":
     print(f"{sum(results)}/{len(results)} passed")

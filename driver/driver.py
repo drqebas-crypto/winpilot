@@ -63,6 +63,7 @@ guard, redact-before-cap, walk timing; indexed click re-checks rect and
 offscreen state before acting.
 """
 import argparse
+import base64, io
 import hashlib
 import hmac
 import json
@@ -109,6 +110,7 @@ CONTROL_VERBS = {
     "/launch", "/focus", "/close", "/clipboard", "/mode",
 }
 TOKEN_VERBS = CONTROL_VERBS | {"/tabtext", "/shot", "/controls",
+                               "/delta", "/capture",
                                "/windows", "/plan", "/wait_for"}
 _MUTATION_LOCK = threading.Lock()  # serialises dispatch (threaded server)
 _SHOT_LOCK = threading.Lock()
@@ -139,6 +141,18 @@ _AGENT_KEY_MONO = [0.0]
 _KEY_BASELINE = [False]
 _LAUNCH_MONO = []
 _SNAPSHOTS = {}
+# Phase 2: per (hwnd, epoch) node rows, kept so a caller can ask for a
+# delta against the epoch it last saw. Bounded: last 8 epochs per
+# window, 120 s TTL. Never persisted.
+_SNAP_TREES = {}
+_SNAP_CACHE_BYTES = 16 * 1024 * 1024
+_SNAP_MIN_PER_WINDOW = 4
+_SNAP_MAX_ENTRY_BYTES = _SNAP_CACHE_BYTES // 4
+_REDACTION_VERSION = "redact-1"
+_DELTA_FIELDS = ("title", "control_type", "class", "enabled",
+                 "offscreen", "rect")
+_ALWAYS_PRESENT = _DELTA_FIELDS + ("parent_id", "children")
+
 _LOOP_MAP = {}
 
 # SelectorMap: latest /controls snapshot per driver, nodes keep live
@@ -403,8 +417,6 @@ def _modal_state(hwnd):
     popup = None
     blocked = False
     try:
-        if not win32gui.IsWindow(hwnd):
-            return None
         if not win32gui.IsWindowEnabled(hwnd):
             blocked = True
     except Exception:
@@ -468,15 +480,34 @@ def _target_hwnd(body, snap=None, hwnd=None):
     return hwnd if (hwnd and _is_int(hwnd)) else None
 
 
+def _dead_target_refusal(hwnd):
+    """A target that no longer exists never gets input.
+
+    v0.2 hardening: with no window hint and a snapshot-only target,
+    a closed handle used to pass the modal gate (a dead hwnd is not a
+    disabled window), skip the epoch fence unless one was sent, and
+    type into whatever had focus. The refusal is explicit and carries
+    no dispatch, so the caller sees a dead target rather than a modal.
+    """
+    return {"ok": False, "error": "not_sent", "reason": "stale_ref",
+            "detail": "target window is gone (dead hwnd)",
+            "not_dispatched": True,
+            "decided_from": {"hwnd": hwnd if _is_int(hwnd) else None}}
+
+
 def _pre_input_gate(body, hwnd):
     """Gate 6 then gate 7, before any focus change or input. None = pass.
 
-    Modal before epoch on purpose: a popup returns the actionable
-    blocked_by_modal instead of a generic stale_snapshot, which would
-    trap the caller in a re-snapshot loop that never clears.
+    Liveness first: a closed target is refused as a dead target, never
+    allowed to fall through to the foreground. Modal before epoch on
+    purpose: a popup returns the actionable blocked_by_modal instead of
+    a generic stale_snapshot, which would trap the caller in a
+    re-snapshot loop that never clears.
     """
     if not hwnd:
         return None
+    if not _hwnd_alive(hwnd):
+        return _dead_target_refusal(hwnd)
     rec = _modal_state(hwnd)
     if rec:
         _modal_audit(rec)
@@ -563,6 +594,14 @@ def _proc_identity(hwnd):
             if kernel32.QueryFullProcessImageNameW(
                     h, 0, buf, ctypes.byref(size)):
                 out["image"] = os.path.basename(buf.value)[:64]
+            ft = (wintypes.FILETIME(), wintypes.FILETIME(),
+                  wintypes.FILETIME(), wintypes.FILETIME())
+            if kernel32.GetProcessTimes(h, ctypes.byref(ft[0]),
+                                        ctypes.byref(ft[1]),
+                                        ctypes.byref(ft[2]),
+                                        ctypes.byref(ft[3])):
+                out["created"] = (int(ft[0].dwHighDateTime) << 32) \
+                    | int(ft[0].dwLowDateTime)
         finally:
             kernel32.CloseHandle(h)
         return out
@@ -884,7 +923,7 @@ def activity(verb, detail, ok, ms, caller=""):
 UIA_WORKER_ENABLED = os.environ.get("WINPILOT_UIA_WORKER", "0") == "1"
 UIA_VERBS = {"/click", "/clickxy", "/move", "/scroll", "/drag", "/type",
              "/key", "/launch", "/focus", "/close", "/clipboard",
-             "/controls", "/tabtext", "/shot", "/plan"}
+             "/controls", "/delta", "/tabtext", "/shot", "/plan"}
 _IN_WORKER = [False]  # True only inside the --uia-exec worker process
 
 
@@ -1159,11 +1198,31 @@ def _uia_exec_loop(stdin=None, stdout=None):
         else:
             op = req.get("op")
             body = req.get("body") or {}
-            handler = POST_VERBS.get(op)
-            _worker_log("op start op=%s" % (op,))
-            if handler is None:
-                out = {"ok": False, "error": "unknown verb"}
+            if op == "__wipe_cache":
+                # Erasure on request from the parent process: the cache
+                # lives here when the UIA worker is on, so a stop in the
+                # parent cannot clear it without this op.
+                out = _wipe_cache_op()
+                handler = None
+            elif op == CAPTURE_MASK_OP:
+                # Capture's one UIA walk. It runs in this process, under
+                # per-monitor DPI v2, for the same reason every other
+                # walk does: a hung COM call is reclaimed with the
+                # process, and the rectangles come back in physical
+                # pixels like the frame they are painted on.
+                try:
+                    with thread_dpi_context():
+                        out = _capture_mask_scan_op(body)
+                except Exception as e:
+                    out = {"ok": False, "error": "mask_scan_incomplete",
+                           "reason": _safe_error(e)}
+                handler = None
             else:
+                handler = POST_VERBS.get(op)
+            _worker_log("op start op=%s" % (op,))
+            if handler is None and op not in ("__wipe_cache", CAPTURE_MASK_OP):
+                out = {"ok": False, "error": "unknown verb"}
+            elif handler is not None:
                 try:
                     with thread_dpi_context():
                         out = handler(body)
@@ -1222,6 +1281,23 @@ def _uia_exec_loop(stdin=None, stdout=None):
             return
 
 
+def _stop_refusal():
+    """The refusal payload when the stop latch is set, else None."""
+    latched = stop_latched()
+    if not latched:
+        return None
+    return {"ok": False, "error": "not_sent", "reason": "emergency_stop",
+            "latched_at": (latched.get("at")
+                           if isinstance(latched, dict) else None),
+            "legacy_error": "emergency stop is latched; clear it on the "
+                            "laptop"}
+
+
+# Verbs refused outright under the stop latch. /delta is here because it
+# walks and caches: a read that writes state is not a read.
+LATCH_VERBS = CONTROL_VERBS | {"/delta"}
+
+
 def _latch_gate(verb):
     """Refusal payload when a control verb meets a latched stop, else None.
 
@@ -1230,15 +1306,9 @@ def _latch_gate(verb):
     before dispatch, so a request that queued while the latch was set
     cannot outrun the stop.
     """
-    if verb not in CONTROL_VERBS:
+    if verb not in LATCH_VERBS:
         return None
-    latched = stop_latched()
-    if not latched:
-        return None
-    return {"ok": False, "error": "not_sent", "reason": "emergency_stop",
-            "latched_at": latched.get("at"),
-            "legacy_error": "emergency stop is latched; clear it on the "
-                            "laptop"}
+    return _stop_refusal()
 
 
 def _caller_id(value):
@@ -1288,6 +1358,15 @@ def _latch_stop(reason="local_trigger", trigger=None):
     except Exception:
         log("could not write stop latch")
         return None
+    _wipe_trees()
+    rec["worker_wipe"] = _worker_wipe_cache()
+    try:
+        with open(STOP_LATCH, "r+", encoding="utf-8") as f:
+            f.seek(0)
+            json.dump(rec, f)
+            f.truncate()
+    except Exception:
+        log("could not record the worker wipe in the stop latch")
     activity("/stop", {"trigger": rec["trigger"],
                        "reason": rec["reason"]}, True, 0)
     log("emergency stop latched: trigger=%s reason=%s"
@@ -2087,6 +2166,866 @@ def _capture_image(scope, body):
     return ImageGrab.grab(all_screens=True), None
 
 
+CAPTURE_FLAG = os.environ.get("WINPILOT_CAPTURE", "0") == "1"
+# Corrected transport: 1280 default with a hard 1600 ceiling, a 1.5 MB
+# raw PNG cap and a 2.0 MB wire cap, one step-down to 960 before
+# refusing payload_too_large.
+CAPTURE_MAX_DIM = 1280
+CAPTURE_HARD_MAX_DIM = 1600
+CAPTURE_RAW_MAX_BYTES = 1_500_000
+CAPTURE_WIRE_MAX_BYTES = 2_000_000
+CAPTURE_STEPDOWN_DIM = 960
+CAPTURE_SENTINEL_A = 0xFF01FE02
+CAPTURE_SENTINEL_B = 0x00FE01FD
+CAPTURE_BOOKEND_DRIFT_PX = 0
+CAPTURE_COOLDOWN_S = (int(os.environ.get("WINPILOT_CAPTURE_COOLDOWN_MS",
+                                         "2000") or 2000) / 1000.0)
+# Capture yields to a person for longer than a control verb does: taking
+# a picture of someone's screen is not something they can see coming.
+CAPTURE_HUMAN_IDLE_MS = int(os.environ.get(
+    "WINPILOT_CAPTURE_HUMAN_IDLE_MS", "20000") or 20000)
+# Clock slack when deciding whether the most recent input was our own.
+CAPTURE_AGENT_SLACK_MS = 1500.0
+PW_RENDERFULLCONTENT = 0x00000002
+# The worker op capture's mask scan runs under. Named here so the
+# parent and the worker body cannot drift apart.
+CAPTURE_MASK_OP = "__capture_maskscan"
+_CAPTURE_LOCK = threading.Lock()
+_CAPTURE_BUSY = [False]
+_CAPTURE_LAST = {}
+
+
+def capture_enabled():
+    return bool(CAPTURE_FLAG)
+
+
+def _capture_affinity(hwnd):
+    """Display affinity must be WDA_NONE: an affinity set means the
+    window is excluded from capture, so a frame would be a lie."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        val = ctypes.c_ulong(0)
+        ok = ctypes.windll.user32.GetWindowDisplayAffinity(
+            wintypes.HWND(hwnd), ctypes.byref(val))
+        if not ok:
+            return False, "affinity_unreadable"
+        if val.value != 0:
+            return False, "display_affinity_set"
+        return True, None
+    except Exception:
+        return False, "affinity_unreadable"
+
+
+def _capture_elevated(hwnd):
+    """An elevated or protected target is refused, not attempted.
+
+    PROCESS_QUERY_LIMITED_INFORMATION (0x1000) is granted from a medium
+    process to a high-integrity process in the same logon, so it answers
+    "readable" for exactly the windows this check exists to refuse. This
+    asks for PROCESS_QUERY_INFORMATION (0x0400), which that target
+    denies, and reads TokenElevation when the handle opens. A failure to
+    answer at all is a refusal.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        advapi32 = ctypes.windll.advapi32
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd),
+                                        ctypes.byref(pid))
+        if not pid.value:
+            return True, "process_unreadable"
+        PROCESS_QUERY_INFORMATION = 0x0400
+        h = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid.value)
+        if not h:
+            # A medium-integrity caller cannot open a high-integrity
+            # process this way. That denial is the signal.
+            return True, "process_elevated_or_unreadable"
+        tok = wintypes.HANDLE()
+        try:
+            TOKEN_QUERY = 0x0008
+            if not advapi32.OpenProcessToken(h, TOKEN_QUERY,
+                                             ctypes.byref(tok)):
+                return True, "process_unreadable"
+            TokenElevation = 20
+            info = wintypes.DWORD(0)
+            need = wintypes.DWORD(0)
+            ok = advapi32.GetTokenInformation(
+                tok, TokenElevation, ctypes.byref(info),
+                ctypes.sizeof(info), ctypes.byref(need))
+            if not ok:
+                return True, "process_unreadable"
+            if int(info.value) != 0:
+                return True, "process_elevated"
+            return False, None
+        finally:
+            try:
+                if tok:
+                    kernel32.CloseHandle(tok)
+            except Exception:
+                pass
+            kernel32.CloseHandle(h)
+    except Exception:
+        return True, "process_unreadable"
+
+
+DWMWA_CLOAKED = 14
+
+
+def _capture_cloaked(hwnd):
+    """A cloaked or hung window is refused, by name.
+
+    A cloaked window still renders: a window on another virtual desktop
+    or a suspended UWP app paints through PrintWindow, overwrites the
+    sentinel, passes the blank check and ships a frame of content the
+    caller is not looking at. The denylist and the mask still apply, so
+    the exposure is bounded, but this is a refusal rather than a
+    best-effort frame. A hung window mostly refuses already; naming it
+    here makes that deliberate rather than incidental.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        val = wintypes.DWORD(0)
+        hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd), DWMWA_CLOAKED, ctypes.byref(val),
+            ctypes.sizeof(val))
+        if int(hr) == 0 and int(val.value) != 0:
+            return "window_cloaked"
+    except Exception:
+        pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+        if ctypes.windll.user32.IsHungAppWindow(wintypes.HWND(hwnd)):
+            return "window_hung"
+    except Exception:
+        pass
+    return None
+
+
+def _capture_blank(im):
+    """A frame with nothing drawn on it is a refusal, never an image.
+
+    Chromium and Electron windows commonly return an all-black frame from
+    PrintWindow, and an empty surface returns one flat colour. The test
+    is coverage, not darkness: keying on the darkest colour refused a
+    white page with black text, which is what a document window looks
+    like. One colour, or one colour over at least 99.5% of a frame with
+    at most two colours in it, is nothing drawn.
+    """
+    try:
+        small = im.convert("RGB")
+        small.thumbnail((64, 64))
+        colors = small.getcolors(maxcolors=64 * 64)
+        if not colors:
+            return True
+        total = sum(c for c, _rgb in colors)
+        if not total:
+            return True
+        if len(colors) == 1:
+            return True
+        top = max(colors, key=lambda c: c[0])[0]
+        # Two colours at most, one of them covering almost everything:
+        # a flat surface with a border or a title bar, nothing drawn.
+        # A page with text downsamples into many greys, so it is not
+        # this shape even when the text is thin.
+        return len(colors) <= 2 and (top / float(total)) >= 0.97
+    except Exception:
+        return True
+
+
+# Tier-2 masking terms: an editable control whose name, id or help text
+# says it holds a secret. English and Arabic, because this laptop is used
+# in both. Masking is defence in depth, not DLP: pixels inside terminals,
+# canvases, PDFs and chat images carry no such labels.
+_SENSITIVE_TERMS = (
+    "password", "passphrase", "passwd", "secret", "api key", "api-key",
+    "apikey", "token", "cvv", "cvc", "security code", "one-time",
+    "one time", "otp", "recovery code", "private key",
+    "\u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631",
+    "\u0627\u0644\u0631\u0642\u0645 \u0627\u0644\u0633\u0631\u064a",
+    "\u0631\u0645\u0632 \u0627\u0644\u062a\u062d\u0642\u0642",
+    "\u0631\u0645\u0632 \u0627\u0644\u062f\u062e\u0648\u0644",
+    "\u0631\u0645\u0632 \u0627\u0644\u0623\u0645\u0627\u0646",
+)
+_SENSITIVE_TYPES = ("Edit", "Document", "Text")
+
+
+def _is_sensitive_control(ctrl):
+    """Tier 2: an editable control that names itself as a secret field."""
+    try:
+        if (ctrl.element_info.control_type or "") not in _SENSITIVE_TYPES:
+            return False
+    except Exception:
+        return False
+    parts = []
+    for getter in ("name", "automation_id", "help_text"):
+        try:
+            parts.append(str(getattr(ctrl.element_info, getter, "") or ""))
+        except Exception:
+            pass
+    try:
+        parts.append(str(ctrl.window_text() or ""))
+    except Exception:
+        pass
+    blob = " ".join(parts).casefold()
+    return any(term in blob for term in _SENSITIVE_TERMS)
+
+
+def _capture_sentinel_fraction(im):
+    """Fraction of pixels still carrying the pre-fill sentinel.
+
+    The bitmap is filled with an impossible two-colour checkerboard
+    before PrintWindow. A window that paints overwrites it; a window that
+    does not (a Chromium or Electron surface, a hung renderer) leaves it,
+    and that is a refusal rather than a black frame we cannot explain.
+    """
+    try:
+        want_a = ((CAPTURE_SENTINEL_A >> 16) & 0xFF,
+                  (CAPTURE_SENTINEL_A >> 8) & 0xFF, CAPTURE_SENTINEL_A & 0xFF)
+        want_b = ((CAPTURE_SENTINEL_B >> 16) & 0xFF,
+                  (CAPTURE_SENTINEL_B >> 8) & 0xFF, CAPTURE_SENTINEL_B & 0xFF)
+        rgb = im.convert("RGB")
+        w, h = rgb.size
+        if not w or not h:
+            return 1.0
+        px = rgb.load()
+        hits = 0
+        for y in range(h):
+            for x in range(w):
+                v = px[x, y]
+                if v == want_a or v == want_b:
+                    hits += 1
+        return hits / float(w * h)
+    except Exception:
+        return 1.0
+
+
+def _capture_sentinel_colorref():
+    """The sentinel colour as a COLORREF.
+
+    COLORREF is 0x00BBGGRR while the sentinel constant is 0x00RRGGBB, so
+    the value is converted rather than passed through: a brush built from
+    the raw constant paints BGR, and the detector, which reads RGB,
+    would never match a pixel it painted itself.
+    """
+    r = (CAPTURE_SENTINEL_A >> 16) & 0xFF
+    g = (CAPTURE_SENTINEL_A >> 8) & 0xFF
+    b = CAPTURE_SENTINEL_A & 0xFF
+    return r | (g << 8) | (b << 16)
+
+
+def _capture_sentinel_brush(gdi32, w, h):
+    """A solid brush in the sentinel colour and the rect to fill.
+
+    CreateSolidBrush is gdi32, not user32: called on user32 it raises and
+    the old code logged that and carried on, which left the pre-fill
+    undone and the detector reading an unpainted frame as a painted one.
+    """
+    import ctypes
+    from ctypes import wintypes
+    # A plain int: COLORREF is 0x00BBGGRR and ctypes converts the int
+    # the same way, without a wrapper whose value is awkward to read.
+    brush = gdi32.CreateSolidBrush(_capture_sentinel_colorref())
+    if not brush:
+        return None
+    return (brush, wintypes.RECT(0, 0, int(w), int(h)))
+
+
+def _capture_sentinel_fill(user32, gdi32, hdc, w, h):
+    """Pre-fill a bitmap with the sentinel colour. True when it worked.
+
+    FillRect is (hdc, rect, brush) in Win32, not (hdc, brush, rect): the
+    call had the last two the wrong way round, so the brush handle was
+    read as a RECT pointer. At best the fill silently did nothing; at
+    worst the side-by-side driver access-violated at the pre-fill. The
+    argument order is pinned by a test against fakes, because a source
+    string check is what let this through twice.
+    """
+    import ctypes
+    brush = _capture_sentinel_brush(gdi32, w, h)
+    if brush is None:
+        return False
+    hbrush, rect = brush
+    try:
+        return bool(user32.FillRect(hdc, ctypes.byref(rect), hbrush))
+    finally:
+        try:
+            gdi32.DeleteObject(hbrush)
+        except Exception:
+            pass
+
+
+def _capture_printwindow(hwnd):
+    """PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT) only.
+
+    There is deliberately no BitBlt path anywhere in this function or
+    below it: a capture that cannot be produced this way is refused.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import win32gui
+        import win32ui
+        from PIL import Image
+        user32 = ctypes.windll.user32
+        rect = win32gui.GetWindowRect(hwnd)
+        left, top, right, bottom = rect
+        w, h = right - left, bottom - top
+        if w <= 0 or h <= 0:
+            return None, "capture_unsupported", "window rect empty"
+        hdc_screen = user32.GetWindowDC(hwnd)
+        if not hdc_screen:
+            return None, "capture_unsupported", "no window dc"
+        try:
+            mfc = win32ui.CreateDCFromHandle(hdc_screen)
+            mem = mfc.CreateCompatibleDC()
+            bmp = win32ui.CreateBitmap()
+            bmp.CreateCompatibleBitmap(mfc, w, h)
+            mem.SelectObject(bmp)
+
+            def _drop_bitmap():
+                try:
+                    win32gui.DeleteObject(bmp.GetHandle())
+                except Exception:
+                    pass
+
+            # Sentinel pre-fill: an impossible colour under everything
+            # PrintWindow should paint. A window that never paints leaves
+            # it in place, and _capture_sentinel_fraction refuses the
+            # frame instead of returning an unexplained black image.
+            #
+            # Deviation, stated: the spec asks for a two-colour
+            # checkerboard. A per-pixel checkerboard over a 1280px window
+            # is too slow in Python inside the capture budget, and it
+            # detects exactly the same condition, so the fill is a solid
+            # impossible colour. Unverified on Windows until the smoke
+            # run; the detection half is tested here.
+            gdi32 = ctypes.windll.gdi32
+            try:
+                filled = _capture_sentinel_fill(user32, gdi32,
+                                                mem.GetSafeHdc(), w, h)
+            except Exception as e:
+                # A pre-fill that did not happen makes the sentinel check
+                # meaningless, so it refuses rather than proceeding.
+                _worker_log("sentinel pre-fill failed: %s"
+                            % _safe_error(str(e)))
+                mem.DeleteDC()
+                _drop_bitmap()
+                return (None, "capture_unsupported", "sentinel pre-fill failed")
+            if not filled:
+                mem.DeleteDC()
+                _drop_bitmap()
+                return (None, "capture_unsupported", "sentinel pre-fill failed")
+            try:
+                ok = user32.PrintWindow(wintypes.HWND(hwnd),
+                                        mem.GetSafeHdc(),
+                                        PW_RENDERFULLCONTENT)
+            finally:
+                pass
+            if not ok:
+                mem.DeleteDC()
+                _drop_bitmap()
+                return None, "capture_unsupported", "printwindow failed"
+            info = bmp.GetInfo()
+            bits = bmp.GetBitmapBits(True)
+            im = Image.frombuffer("RGB", (info["bmWidth"],
+                                          info["bmHeight"]), bits,
+                                  "raw", "BGRX", 0, 1)
+            mem.DeleteDC()
+            _drop_bitmap()
+            return im.copy(), None, None
+        finally:
+            user32.ReleaseDC(hwnd, hdc_screen)
+    except Exception as e:
+        return None, "capture_unsupported", _safe_error(e)
+
+
+def _capture_mask(im, rects, origin=(0, 0)):
+    """Paint every sensitive rectangle out; None if any could not be.
+
+    `rects` are screen rectangles from the UIA scan and the frame is the
+    window only, so each box moves by -origin first. Painting at the raw
+    screen position masks the wrong part of any window that is not at
+    0,0, which is most of them.
+
+    Returns the number of boxes painted, counting only those that
+    intersect the frame. None means do not ship this frame: a malformed
+    rectangle is a secret field whose position is unknown, an off-frame
+    rectangle means the scan and the frame disagree about which window
+    this is, and a drawing failure means nothing was masked. All three
+    used to be skipped or swallowed, and the count then described the
+    scan rather than the picture.
+    """
+    try:
+        from PIL import ImageDraw
+        draw = ImageDraw.Draw(im)
+    except Exception:
+        return None
+    ox, oy = int(origin[0]), int(origin[1])
+    masked = 0
+    for r in rects or []:
+        try:
+            left, top, right, bottom = (int(r[0]), int(r[1]),
+                                        int(r[2]), int(r[3]))
+        except Exception:
+            return None
+        box = [left - ox, top - oy, right - ox, bottom - oy]
+        if box[2] <= box[0] or box[3] <= box[1]:
+            continue
+        if box[2] <= 0 or box[3] <= 0 \
+                or box[0] >= im.width or box[1] >= im.height:
+            return None
+        try:
+            draw.rectangle(box, fill=(0, 0, 0))
+        except Exception:
+            return None
+        masked += 1
+    return masked
+
+
+def _capture_gate_order():
+    """The gate order, in one place so a test can read it.
+
+    1 auth+scope (the route), 2 flag, 3 emergency stop, 4 human_active,
+    5 concurrency+cooldown, 6 window rect, 7 crop validation, 8 denylist
+    (window title and address-bar URL), 9 elevation, 10 affinity,
+    11 modal, 12 epoch, 13 mask scan, 14 PrintWindow, 15 bookend
+    re-validation (identity, title, denylist, elevation, affinity, modal,
+    rect, epoch, mask set), 16 blank and sentinel, then mask/crop/
+    downscale/encode/zeroize and a hash-only receipt.
+    """
+    return ("auth", "flag", "emergency", "human_active", "concurrency",
+            "rect", "crop", "denylist", "security", "modal", "epoch",
+            "maskscan", "printwindow", "bookend", "blackframe", "encode",
+            "receipt")
+
+
+def _capture_human_active():
+    """A person at this machine: yield, and yield when we cannot tell.
+
+    Capture-specific, and agent-aware. The idle reading alone cannot tell
+    a person from the driver: every /key, /type, /click and /launch the
+    driver makes resets the same timer, so a raw idle check refused every
+    capture for twenty seconds after the driver's own keystroke and made
+    drive-then-capture impossible. The rule is:
+
+      - no idle reading at all: yield (fail closed);
+      - idle at or beyond the threshold: nothing recent, capture;
+      - recent input that our own last verb explains: capture;
+      - recent input that happened after our last verb: a person, yield.
+
+    "Explains" means our verb was the most recent input, within a small
+    clock slack. A person who typed after us is not explained by us, and
+    that is the case this yields on.
+    """
+    try:
+        idle = user_idle_ms()
+    except Exception:
+        return True
+    if idle is None:
+        return True
+    if idle >= CAPTURE_HUMAN_IDLE_MS:
+        return False
+    since_agent = ((time.time() - _LAST_AGENT_VERB[0]) * 1000.0
+                   if _LAST_AGENT_VERB[0] else float("inf"))
+    if since_agent - CAPTURE_AGENT_SLACK_MS <= idle:
+        return False
+    return True
+
+
+def _capture_crop_ok(body, rect):
+    """A crop must lie strictly inside the window. Refuse, never clamp."""
+    crop = body.get("crop")
+    if crop is None:
+        return None
+    if not (isinstance(crop, list) and len(crop) == 4
+            and all(isinstance(v, int) and not isinstance(v, bool)
+                    for v in crop)):
+        return "invalid_crop"
+    x, y, w, h = crop
+    left, top, right, bottom = rect
+    if w <= 0 or h <= 0 or x < left or y < top \
+            or x + w > right or y + h > bottom:
+        return "invalid_crop"
+    return None
+
+
+def _capture_bookend(spec, hwnd, rect, epoch, nodes, window=None,
+                     scan_epoch=None):
+    """Re-validate after the capture and before returning: identity,
+    title, denylist, affinity, modal, exact rect, epoch, and the
+    sensitive-control set. Any drift means the frame may not be the
+    window it claims to be.
+
+    The epoch is the one taken before the scan, not a fresh reading
+    compared with itself. The scan is taken the same way as the first
+    one, worker included, so the two lists are comparable, and a scan
+    that fails here is drift rather than a pass: a bookend that cannot
+    look has not checked anything.
+    """
+    if stop_latched():
+        return "emergency_stop"
+    if not _hwnd_alive(hwnd):
+        return "capture_unstable"
+    if tuple(_window_rect(hwnd) or ()) != tuple(rect):
+        return "capture_unstable"
+    title = _spec_title(spec)
+    if window is not None and window.casefold() not in title.casefold():
+        return "capture_unstable"
+    if _denied(title, _address_bar_url(spec)):
+        return "capture_unstable"
+    elevated, _why = _capture_elevated(hwnd)
+    if elevated:
+        return "capture_unstable"
+    ok, _why2 = _capture_affinity(hwnd)
+    if not ok:
+        return "capture_unstable"
+    if _modal_state(hwnd) is not None:
+        return "capture_unstable"
+    if _capture_cloaked(hwnd):
+        return "capture_unstable"
+    if _epoch_current(hwnd) != epoch:
+        return "capture_unstable"
+    after, _how, after_epoch = _capture_mask_scan(
+        window if window is not None else title, hwnd, epoch=epoch)
+    if after is None or after != _capture_mask_rects_cached(nodes):
+        return "capture_unstable"
+    if scan_epoch is not None and after_epoch is not None \
+            and after_epoch != scan_epoch:
+        return "capture_unstable"
+    return None
+
+
+def _capture_encode(im):
+    """PNG bytes of an image, no file anywhere."""
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _capture_zeroize(im):
+    """Overwrite the pixel buffer and close it. Python cannot promise
+    SecureZeroMemory, but the buffer is reused and freed rather than
+    kept, and no copy is written anywhere."""
+    try:
+        im.paste((0, 0, 0, 0), (0, 0, im.width, im.height))
+    except Exception:
+        pass
+    try:
+        im.close()
+    except Exception:
+        pass
+
+
+def _capture_mask_rects(spec, hwnd):
+    """Sensitive rectangles from a fresh, strict scan, or None.
+
+    None means the scan could not be trusted: truncated at the limit or
+    the deadline, the window died mid-walk, or a control could not be
+    read. All three used to come back as an empty list, which reads
+    exactly like "this window has nothing to mask".
+    """
+    try:
+        out, _nodes, _w, _t = _walk_controls(spec, hwnd, 500, False,
+                                             strict=True)
+    except Exception:
+        return None
+    if out is None:
+        return None
+    return _capture_mask_rects_cached(out)
+
+
+def _capture_mask_rects_cached(nodes):
+    """Sensitive rectangles as sorted int 4-tuples.
+
+    Accepts either a walk's node dicts or rectangles already reduced, so
+    a caller that re-uses a scan cannot crash the comparison it feeds.
+    """
+    rects = []
+    for n in nodes or []:
+        if isinstance(n, dict):
+            # A walk's node: only a password field or a control the
+            # sensitivity rules flagged. Filtering here is what keeps the
+            # mask to secrets; the rectangles passed in have already been
+            # filtered by whoever reduced them.
+            if not (n.get("title") == "[password]" or n.get("sensitive")):
+                continue
+            r = n.get("rect")
+        else:
+            r = n
+        try:
+            if not r or len(r) != 4:
+                continue
+            rects.append(tuple(int(v) for v in r))
+        except Exception:
+            continue
+    return sorted(rects)
+
+
+def _capture_mask_scan_op(body):
+    """Worker body: the capture mask scan, and nothing else.
+
+    Only rectangles leave the worker. No control titles, no values, no
+    tree: a mask list is enough to paint with and says nothing about what
+    was on screen.
+    """
+    try:
+        window = _require_str(body, "window").strip()
+        want = body.get("hwnd")
+        spec = find_window_spec(window)
+    except PreInputError as e:
+        return {"ok": False, "error": "mask_scan_incomplete",
+                "reason": _safe_error(e)}
+    if spec is None:
+        return {"ok": False, "error": "mask_scan_incomplete",
+                "reason": "window_not_found"}
+    hwnd = _window_hwnd(spec)
+    if want is not None and int(hwnd or 0) != int(want):
+        # Another window answers to the same title. Its rectangles are
+        # not this frame's rectangles, so this scan cannot be used.
+        return {"ok": False, "error": "mask_scan_incomplete",
+                "reason": "window_mismatch"}
+    rects = _capture_mask_rects(spec, hwnd)
+    if rects is None:
+        return {"ok": False, "error": "mask_scan_incomplete",
+                "reason": "walk_failed"}
+    return {"ok": True, "rects": [list(r) for r in rects],
+            "count": len(rects), "hwnd": int(hwnd or 0),
+            "window_epoch": _epoch_current(hwnd)}
+
+
+def _capture_mask_scan(window, hwnd, epoch=None):
+    """Mask rectangles: (rects, how, scan_epoch) or (None, reason, None).
+
+    With the UIA worker on, the walk runs there so it shares the worker's
+    per-monitor DPI v2 context and can be reclaimed with the process.
+    None is not the same as an empty list: a failed scan refuses the
+    capture, because "nothing to mask" and "could not look" must never
+    come back as the same answer.
+
+    Both routes check they scanned the window they were asked about. The
+    worker route also has its rectangles, its count and its epoch
+    checked: a worker that answers with the wrong window, the wrong
+    count, or a frame from before the scan is a refusal, not data.
+    """
+    if UIA_WORKER_ENABLED and not _IN_WORKER[0]:
+        out, status = _UIA[0].call(CAPTURE_MASK_OP,
+                                   {"window": window,
+                                    "hwnd": int(hwnd or 0)})
+        if status != "ok" or not isinstance(out, dict) or not out.get("ok"):
+            _worker_log("mask scan failed status=%s out=%s" % (status, out))
+            return None, "worker_%s" % (status,), None
+        if int(out.get("hwnd") or 0) != int(hwnd or 0):
+            _worker_log("mask scan hwnd mismatch want=%s got=%s"
+                        % (hwnd, out.get("hwnd")))
+            return None, "worker_window_mismatch", None
+        raw = out.get("rects")
+        if not isinstance(raw, list) or out.get("count") != len(raw):
+            return None, "worker_count_mismatch", None
+        rects = []
+        for r in raw:
+            if not isinstance(r, (list, tuple)) or len(r) != 4:
+                return None, "worker_rect_shape", None
+            try:
+                rects.append(tuple(int(v) for v in r))
+            except Exception:
+                return None, "worker_rect_shape", None
+        # The worker has its own boot tag, so its epoch is never equal
+        # to the parent's and comparing them refused every worker
+        # capture. It is returned instead, and the two scans of one
+        # capture are compared with each other.
+        return sorted(rects), "worker", out.get("window_epoch")
+    try:
+        spec = find_window_spec(window)
+    except PreInputError as e:
+        return None, _safe_error(e), None
+    if spec is None:
+        return None, "window_not_found", None
+    got = _window_hwnd(spec)
+    if int(got or 0) != int(hwnd or 0):
+        # Two windows answer to the same title. Masking rectangles from
+        # the other one would paint the wrong frame, and the bookend
+        # would re-scan that same wrong window and agree with itself.
+        return None, "window_mismatch", None
+    rects = _capture_mask_rects(spec, hwnd)
+    if rects is None:
+        return None, "walk_incomplete", None
+    # Normalised here, not left to the caller: the two routes must hand
+    # back the same shape or the bookend compares a list with a tuple
+    # and every capture ends as drift.
+    now = _epoch_current(hwnd)
+    if epoch is not None and now != epoch:
+        return None, "epoch_moved", None
+    return _capture_mask_rects_cached(rects), "inproc", now
+
+
+def _capture_finish(im, body, rect, nodes):
+    """Mask, crop, downscale, encode and zeroize one frame.
+
+    Returns (payload, None) or (None, refusal). Every path out of here
+    zeroizes every image it made, including the original when a crop
+    replaced it and the step-down copy: the old tail zeroized only the
+    last object it happened to hold, and reported the pre-step-down
+    dimensions in the receipt.
+    """
+    im2 = None
+    try:
+        mask_count = _capture_mask(im, nodes, origin=(rect[0], rect[1]))
+        if mask_count is None:
+            return None, _refuse("capture refused: mask_failed", 409)
+        if body.get("crop"):
+            x, y, w, h = body["crop"]
+            cropped = im.crop((x - rect[0], y - rect[1],
+                               x - rect[0] + w, y - rect[1] + h))
+            _capture_zeroize(im)
+            im = cropped
+        # 1280 by default; the 1600 hard ceiling is an assertion, not a
+        # target, so nothing is ever enlarged to reach it.
+        dim = min(CAPTURE_MAX_DIM, CAPTURE_HARD_MAX_DIM)
+        if max(im.width, im.height) > dim:
+            im.thumbnail((dim, dim))
+        if max(im.width, im.height) > CAPTURE_HARD_MAX_DIM:
+            return None, _refuse("payload_too_large", 413)
+        raw = _capture_encode(im)
+        if len(raw) > CAPTURE_RAW_MAX_BYTES:
+            im2 = im.copy()
+            im2.thumbnail((CAPTURE_STEPDOWN_DIM, CAPTURE_STEPDOWN_DIM))
+            raw = _capture_encode(im2)
+        if len(raw) > CAPTURE_RAW_MAX_BYTES:
+            return None, _refuse("payload_too_large", 413)
+        b64 = base64.b64encode(raw).decode("ascii")
+        if len(b64) > CAPTURE_WIRE_MAX_BYTES:
+            return None, _refuse("payload_too_large", 413)
+        out_im = im2 if im2 is not None else im
+        width, height = out_im.width, out_im.height
+        return {"format": "png", "width": width, "height": height,
+                "bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "data_b64": b64, "mask_count": mask_count,
+                "capture_px": [width, height]}, None
+    finally:
+        for obj in (im, im2):
+            if obj is not None:
+                _capture_zeroize(obj)
+
+
+def capture(body):
+    """Phase 2 B: PrintWindow capture of one named window.
+
+    Gates run in the order _capture_gate_order() names. Any refusal
+    returns 0 bytes; nothing is written to disk; the receipt carries a
+    hash, dimensions and a mask count, never a path.
+    """
+    if not capture_enabled():
+        return _refuse("capture disabled (WINPILOT_CAPTURE=0)", 403)
+    stop = _stop_refusal()
+    if stop:
+        return stop
+    try:
+        window = _require_str(body, "window").strip()
+        expected = body.get("expected_epoch")
+        if expected is not None and (not isinstance(expected, str)
+                                     or not expected
+                                     or len(expected) > 64):
+            return _refuse("expected_epoch must be a short string")
+        # The caller comes from the request header, never from the body:
+        # a body field used to set the cooldown key, so a caller could
+        # rename itself and skip the rate limit.
+        caller = _caller_id(getattr(_CTX, "caller", "")) or "unknown"
+        spec = find_window_spec(window)
+    except PreInputError as e:
+        return _refuse(str(e))
+    if spec is None:
+        return _refuse("window not found")
+    hwnd = _window_hwnd(spec)
+    if not _hwnd_alive(hwnd):
+        return _refuse("window is gone (dead hwnd)")
+    if _capture_human_active():
+        return _refuse("capture refused: human_active_yield", 409)
+    now = time.monotonic()
+    with _CAPTURE_LOCK:
+        last = _CAPTURE_LAST.get(caller, 0.0)
+        if now - last < CAPTURE_COOLDOWN_S:
+            return _refuse("capture cooldown", 429)
+        if _CAPTURE_BUSY[0]:
+            return _refuse("capture busy", 409)
+        _CAPTURE_BUSY[0] = True
+    try:
+        raw_rect = _window_rect(hwnd)
+        if not raw_rect or len(raw_rect) != 4:
+            return _refuse("capture refused: window_rect_unreadable", 409)
+        rect = [int(v) for v in raw_rect]
+        crop_err = _capture_crop_ok(body, rect)
+        if crop_err:
+            return _refuse(crop_err)
+        deny = _denied(_spec_title(spec), _address_bar_url(spec))
+        if deny:
+            return _refuse(deny, 403)
+        elevated, why = _capture_elevated(hwnd)
+        if elevated:
+            return _refuse("capture refused: %s" % why, 403)
+        ok, why = _capture_affinity(hwnd)
+        if not ok:
+            return _refuse("capture refused: %s" % why, 403)
+        if _modal_state(hwnd) is not None:
+            return _refuse("capture refused: blocked_by_modal", 409)
+        cloak = _capture_cloaked(hwnd)
+        if cloak:
+            return _refuse("capture refused: %s" % cloak, 409)
+        # One epoch reading, before the scan, used for the expected-epoch
+        # comparison, the scan and the bookend. The bookend used to be
+        # handed a fresh reading, so it compared the window with itself.
+        epoch = _epoch_current(hwnd)
+        if expected is not None and epoch != expected:
+            return _epoch_refusal(expected, epoch)
+        nodes, scan_how, scan_epoch = _capture_mask_scan(window, hwnd,
+                                                         epoch=epoch)
+        if nodes is None:
+            return _refuse("capture refused: mask_scan_incomplete (%s)"
+                           % (scan_how,), 409)
+        im, err, detail = _capture_printwindow(hwnd)
+        if im is None:
+            return _refuse("capture_unsupported: %s" % (detail or err), 409)
+        try:
+            drift = _capture_bookend(spec, hwnd, rect, epoch, nodes,
+                                     window=window, scan_epoch=scan_epoch)
+            if drift:
+                return _refuse(drift, 409)
+            if _capture_sentinel_fraction(im) > 0.01:
+                return _refuse("capture_unsupported: unpainted sentinel", 409)
+            if _capture_blank(im):
+                return _refuse("capture_unsupported: blank frame", 409)
+            payload, refusal = _capture_finish(im, body, rect, nodes)
+            im = None
+        finally:
+            if im is not None:
+                _capture_zeroize(im)
+        if refusal is not None:
+            return refusal
+        out = {"ok": True}
+        out.update(payload)
+        out.update({"mask_scan": scan_how,
+                    "process_class": _proc_identity(hwnd).get("image", ""),
+                    "window_epoch": epoch,
+                    "scale_factor": 1.0, "window_rect": list(rect),
+                    "_dispatched": False})
+        return out
+    finally:
+        with _CAPTURE_LOCK:
+            _CAPTURE_BUSY[0] = False
+            # The cooldown runs from the END of a capture, not its start.
+            # Stamped at the start, a two-second window against a
+            # three-second capture had always expired by the time the next
+            # request could hold the mutation lock, so the gate never
+            # fired once in a live run.
+            _CAPTURE_LAST[caller] = time.monotonic()
+
+
 def shot(body=None):
     body = dict(body or {})
     scope = body.get("scope")
@@ -2227,11 +3166,353 @@ def _ctrl_offscreen(ctrl):
     return False
 
 
+
+def _node_fields(node):
+    out = {}
+    for k in _DELTA_FIELDS:
+        v = node.get(k)
+        out[k] = list(v) if k == "rect" and isinstance(v, list) else v
+    out["parent_id"] = node.get("parent_id")
+    out["children"] = list(node.get("children") or [])
+    return out
+
+
+def _tree_sha256(rows):
+    """Canonical hash of a redacted tree: clients verify
+    sha256(apply_delta(prev, delta)) == resp["tree_sha256"]."""
+    canon = json.dumps(
+        [{"nid": r.get("nid"), "index": r.get("index"),
+          "fields": r.get("fields") or {}} for r in rows],
+        sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canon.encode("utf-8", "replace")).hexdigest()
+
+
+def _scope_key(scope):
+    """(hwnd, pid, create_time) as a string mixed into every node id,
+    so a pid reused by the same image cannot inherit a stale tree."""
+    if not scope:
+        return ""
+    hwnd, ident = scope
+    if not isinstance(ident, dict):
+        ident = {}
+    return "%s:%s:%s" % (hwnd, ident.get("pid"), ident.get("created"))
+
+
+def _rid_hash(rid, scope_key=""):
+    return "r:" + hashlib.sha256(
+        ("%s|" % scope_key
+         + "/".join(str(int(x)) for x in rid)).encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def _assign_ids(nodes, scope=None):
+    """Node identity: UIA RuntimeId primary, scoped by the tree's
+    (hwnd, pid, process_create_time) scope. The hash fallback is used
+    only where the RuntimeId is empty or not unique in this walk, and
+    it is scoped to siblings sharing the same key, never a raw child
+    index. Parents carry their children in walk order, so a reorder
+    reconstructs exactly."""
+    counts = {}
+    for n in nodes:
+        rid = n.get("_rid")
+        if rid:
+            counts[rid] = counts.get(rid, 0) + 1
+    scope_key = _scope_key(scope)
+    rid_map, sib_seen = {}, {}
+    for n in nodes:
+        rid = n.get("_rid")
+        prid = n.get("_prid")
+        # A parent id is used only when that parent is unique in this
+        # walk: a duplicated or absent parent leaves the link unknown
+        # rather than pointing at the wrong node.
+        parent_id = rid_map.get(prid) if prid and counts.get(prid) == 1 \
+            else None
+        if rid and counts.get(rid) == 1:
+            nid = _rid_hash(rid, scope_key)
+        else:
+            base = "%s|%s|%s|%s|%s" % (prid or "", parent_id or "",
+                                       n.get("control_type") or "",
+                                       n.get("_aid") or "",
+                                       n.get("class") or "")
+            ordn = sib_seen.get(base, 0) + 1
+            sib_seen[base] = ordn
+            nid = "f:" + hashlib.sha256(
+                ("%s|%s#%d" % (scope_key, base, ordn)).encode(
+                    "utf-8", "replace")
+            ).hexdigest()[:16]
+        n["nid"] = nid
+        n["parent_id"] = parent_id
+        if rid:
+            rid_map.setdefault(rid, nid)
+    kids = {}
+    for n in nodes:
+        kids.setdefault(n.get("parent_id"), []).append(n["nid"])
+    for n in nodes:
+        n["children"] = kids.get(n["nid"], [])
+    return nodes
+
+
+def _scope_readable(ident):
+    """A tree is delta-eligible only when the process creation time is
+    known: hwnd and pid alone cannot tell a reused pid from the same
+    process, so ids would collide across a restart."""
+    return isinstance(ident, dict) and bool(ident.get("created"))
+
+
+def _identity_same(a, b):
+    """Scope comparison: pid and image must match when both are known.
+    An unreadable identity is no evidence either way, so it never
+    forces a full snapshot on its own."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return True
+    if not a or not b:
+        return True
+    for k in ("pid", "image", "created"):
+        if k in a and k in b and a[k] != b[k]:
+            return False
+    return True
+
+
+def _remember_tree(hwnd, epoch, rows, snap_hash, tree_sha256=None,
+                   opts=None, identity=None, title=None):
+    """Bounded cache: 4-8 trees per window, a 16 MB ceiling that is
+    soft because the per-window floor wins over it, and a TTL enforced
+    on activity (idle retention is unbounded: no timer). A
+    store is refused under the stop latch or a denylisted title, and
+    wiped on close, on a dead window and by title when the window is
+    gone. Never persisted."""
+    now = time.monotonic()
+    entry = {"nodes": rows, "hash": snap_hash, "boot": _BOOT_ID,
+             "ts_mono": now, "tree_sha256": tree_sha256,
+             "opts": opts, "redaction": _REDACTION_VERSION,
+             "identity": identity, "title": title,
+             "bytes": len(json.dumps(rows, ensure_ascii=False,
+                                     separators=(",", ":"))
+                          .encode("utf-8", "replace"))}
+    if stop_latched() or _denied(title, None):
+        # Wipe, then do not store: a wipe followed by a re-cache is
+        # the same as no wipe at all.
+        _wipe_trees(hwnd)
+        return
+    if entry["bytes"] > _SNAP_MAX_ENTRY_BYTES:
+        # Too big to cache inside the ceiling: no stored tree means the
+        # next call is answered with a full snapshot, never a delta
+        # that was never size-checked.
+        _SNAP_TREES.pop((hwnd, epoch), None)
+        return
+    _SNAP_TREES[(hwnd, epoch)] = entry
+    for k in [k for k, v in _SNAP_TREES.items()
+              if now - v["ts_mono"] > 120]:
+        _SNAP_TREES.pop(k, None)
+    mine = [k for k in _SNAP_TREES if k[0] == hwnd]
+    while len(mine) > 8:
+        oldest = min(mine, key=lambda k: _SNAP_TREES[k]["ts_mono"])
+        _SNAP_TREES.pop(oldest, None)
+        mine.remove(oldest)
+    _trim_tree_bytes(protect=(hwnd, epoch))
+
+
+def _trim_tree_bytes(limit_bytes=None, protect=None,
+                     floor=None):
+    """Byte ceiling with a floor and a protected entry.
+
+    Never drops a window below `floor` trees and never drops the tree
+    just stored: losing it would silently skip the delta_bytes check
+    on the next call and turn a measurable delta into an unmeasured
+    one. An oversized single tree is refused at store time instead."""
+    cap = _SNAP_CACHE_BYTES if limit_bytes is None else limit_bytes
+    floor = _SNAP_MIN_PER_WINDOW if floor is None else floor
+    while _SNAP_TREES and sum(
+            v.get("bytes", 0) for v in _SNAP_TREES.values()) > cap:
+        counts = {}
+        for k in _SNAP_TREES:
+            counts[k[0]] = counts.get(k[0], 0) + 1
+        candidates = [k for k in _SNAP_TREES
+                      if k != protect and counts[k[0]] > floor]
+        if not candidates:
+            return
+        oldest = min(candidates, key=lambda k: _SNAP_TREES[k]["ts_mono"])
+        _SNAP_TREES.pop(oldest, None)
+
+
+def _wipe_cache_op(body=None):
+    """Erase every cached tree in this process and report how many."""
+    n = len(_SNAP_TREES)
+    _wipe_trees()
+    return {"ok": True, "wiped": n}
+
+
+def _worker_wipe_cache():
+    """Ask the UIA worker to erase its cache and say what happened.
+
+    Returns a short status the stop record can carry: worker_off,
+    worker_down, wiped:<n> or failed:<reason>. A skip or a failure is
+    reported, never silent: a worker that is hung still holds trees.
+    """
+    if not UIA_WORKER_ENABLED:
+        return "worker_off"
+    try:
+        worker = _UIA[0]
+        if not worker.alive():
+            return "worker_down"
+        out, status = worker.call("__wipe_cache", {})
+        if status != "ok" or not isinstance(out, dict) or not out.get("ok"):
+            _worker_log("wipe_cache status=%s out=%s" % (status, out))
+            return "failed:%s" % (status,)
+        return "wiped:%s" % out.get("wiped")
+    except Exception as e:
+        _worker_log("wipe_cache failed: %s" % _safe_error(str(e)))
+        return "failed:%s" % type(e).__name__
+
+
+def _prune_trees(ttl=120.0):
+    """Enforce the TTL on activity. Idle retention is still unbounded
+    (there is no timer thread), so this bounds it once traffic
+    resumes rather than in real time."""
+    now = time.monotonic()
+    for k in [k for k, v in _SNAP_TREES.items()
+              if now - v.get("ts_mono", now) > ttl]:
+        _SNAP_TREES.pop(k, None)
+
+
+def _wipe_trees_title(title):
+    """Drop trees for a window by title, for the case where the window
+    is gone and there is no handle left to key on.
+
+    Match is containment either way, not equality: callers pass whatever
+    window string they searched with, and a substring ("Note" for
+    "Notepad") must still find the tree it left behind.
+    """
+    low = (title or "").casefold().strip()
+    if not low:
+        return
+    for k in [k for k, v in _SNAP_TREES.items()
+              if (lambda t: bool(t) and (low in t or t in low))(
+                  (v.get("title") or "").casefold().strip())]:
+        _SNAP_TREES.pop(k, None)
+
+
+def _wipe_trees(hwnd=None):
+    """Drop cached trees: one window (close), or all of them (stop)."""
+    for k in [k for k in _SNAP_TREES if hwnd is None or k[0] == hwnd]:
+        _SNAP_TREES.pop(k, None)
+
+
+def _force_full(full, reason, since):
+    out = dict(full)
+    out.pop("_rows", None)
+    out["delta"] = False
+    out["full_required"] = True
+    out["full_reason"] = reason
+    out["since_epoch"] = since
+    return out
+
+
+def _diff_trees(prev_rows, new_rows):
+    """Patch-only delta: a change carries the fields to set and the
+    fields to unset. It never carries a previous value."""
+    prev = {r["nid"]: r for r in prev_rows}
+    new = {r["nid"]: r for r in new_rows}
+    added = [r for r in new_rows if r["nid"] not in prev]
+    # No previous values leave the driver, not even on a removal.
+    removed = [{"nid": r["nid"]} for r in prev_rows if r["nid"] not in new]
+    changed = []
+    for r in new_rows:
+        p = prev.get(r["nid"])
+        if p is None:
+            continue
+        setv, unset = {}, []
+        for k in _DELTA_FIELDS + ("parent_id", "children"):
+            nv = r["fields"].get(k)
+            pv = p["fields"].get(k)
+            if nv == pv:
+                continue
+            if k in _ALWAYS_PRESENT:
+                # Emitted on every node, so a null is a value, not an
+                # absence: unset here would rebuild a tree that hashes
+                # differently from the fresh one.
+                setv[k] = nv
+            elif nv is None:
+                unset.append(k)
+            else:
+                setv[k] = nv
+        if setv or unset:
+            changed.append({"nid": r["nid"], "index": r["index"],
+                            "set": setv, "unset": unset})
+    return added, removed, changed
+
+
+def apply_delta(prev_rows, added, removed, changed, order=None):
+    """prev tree + delta, used by the proof and by callers that cache.
+
+    Returns rows sorted by index, each {nid, index, fields}. Exactness
+    against a fresh full snapshot is the G7 gate.
+    """
+    drop = {r["nid"] for r in removed}
+    rows = [dict(r, fields=dict(r["fields"])) for r in prev_rows
+            if r["nid"] not in drop]
+    by_nid = {r["nid"]: i for i, r in enumerate(rows)}
+    for r in changed:
+        if r["nid"] in by_nid:
+            i = by_nid[r["nid"]]
+            f = dict(rows[i]["fields"])
+            f.update(r.get("set") or {})
+            for k in (r.get("unset") or []):
+                f.pop(k, None)
+            rows[i] = {"nid": r["nid"], "index": r["index"],
+                       "fields": f}
+    for r in added:
+        rows.append({"nid": r["nid"], "index": r["index"],
+                     "fields": dict(r["fields"])})
+    if order:
+        # Walk order is part of the patch: a removed node shifts every
+        # index after it, so position is rebuilt from `order` rather
+        # than trusted from the previous tree.
+        pos = {nid: i for i, nid in enumerate(order)}
+        rows.sort(key=lambda r: pos.get(r["nid"], 10 ** 9))
+        for i, r in enumerate(rows):
+            r["index"] = i
+        return rows
+    return sorted(rows, key=lambda r: (r["index"] if r["index"] is not None
+                                       else 10 ** 9))
+
+
+def _ctrl_runtime_id(ctrl):
+    """UIA RuntimeId as an int tuple, or None when the control has none
+    (or the provider raises). Never fatal: a missing id only sends that
+    node to the sibling-scoped fallback."""
+    try:
+        rid = ctrl.element_info.runtime_id
+    except Exception:
+        return None
+    if not rid:
+        return None
+    try:
+        return tuple(int(x) for x in rid)
+    except Exception:
+        return None
+
+
 def _walk_controls(spec, hwnd, limit, interactive, deadline_s=5.0,
-                   max_walked=2000):
+                   max_walked=2000, identity=None, strict=False):
+    """Walk a window's controls.
+
+    strict is for the capture mask scan: there, a walk that was
+    truncated, lost its window, or could not read one control returns
+    None, because a partial tree cannot say a password field was absent.
+    /controls keeps the tolerant behaviour: it reports what it read and
+    says how much it walked.
+    """
+    # The tree cache lives in whichever process serves this walk. With
+    # the UIA worker on that is the worker, not the main process, so
+    # the stop latch is honoured here rather than only in the handler.
+    if stop_latched():
+        _wipe_trees()
     out, nodes, walked = [], [], 0
     deadline = time.monotonic() + deadline_s
     truncated = False
+    # Phase 2 delta identity: UIA RuntimeId, scoped to the process.
+    # See _assign_ids for the fallback used only on empty/duplicate ids.
     if _IN_WORKER[0]:
         # Breadcrumb before the walk: if a native COM call kills the
         # worker mid-tree (the laptop snapshot failure past ~20
@@ -2257,21 +3538,48 @@ def _walk_controls(spec, hwnd, limit, interactive, deadline_s=5.0,
             pw = _is_password(ctrl)
             node = {"index": len(out),
                     "title": "[password]" if pw else (ctrl.window_text() or "")[:512],
+                    "sensitive": bool(pw) or _is_sensitive_control(ctrl),
                     "control_type": ctype,
                     "class": (ctrl.class_name() or "")[:128],
                     "enabled": _ctrl_enabled(ctrl),
                     "offscreen": _ctrl_offscreen(ctrl),
                     "rect": [rect.left, rect.top, rect.right, rect.bottom]}
         except Exception:
+            if strict:
+                # An unreadable control could be the password field. A
+                # scan that skips it and says "nothing to mask" is the
+                # fail-open this strictness exists to close.
+                return None, None, walked, truncated
             continue
+        try:
+            _aid = (ctrl.element_info.automation_id or "")[:128]
+        except Exception:
+            _aid = ""
+        _rid = _ctrl_runtime_id(ctrl)
+        _prid = None
+        try:
+            _parent = ctrl.GetParentControl()
+            if _parent is not None:
+                _prid = _ctrl_runtime_id(_parent)
+        except Exception:
+            _prid = None
         out.append(node)
-        nodes.append(dict(node, el=ctrl))
+        nodes.append(dict(node, el=ctrl, _aid=_aid, _rid=_rid,
+                          _prid=_prid))
         if _IN_WORKER[0] and len(out) % 10 == 0:
             _worker_log("walk progress walked=%d collected=%d limit=%s"
                         % (walked, len(out), limit))
     if _IN_WORKER[0]:
         _worker_log("walk done walked=%d collected=%d truncated=%s"
                     % (walked, len(out), truncated))
+    if strict and truncated:
+        return None, None, walked, truncated
+    _assign_ids(nodes, scope=(hwnd, identity) if identity is not None
+                else (hwnd, _proc_identity(hwnd)))
+    for _n in nodes:
+        _n.pop("_aid", None)
+        _n.pop("_rid", None)
+        _n.pop("_prid", None)
     return out, nodes, walked, truncated
 
 
@@ -2301,13 +3609,142 @@ def controls(body):
                           interactive, fmt, inter_only, coords)
 
 
+def delta_controls(body):
+    """Phase 2 A: snapshot delta against a known epoch.
+
+    Never a silent partial: anything the driver cannot answer from a
+    stored tree comes back as full_required with a full snapshot.
+    """
+    _prune_trees()
+    stop = _stop_refusal()
+    if stop:
+        _wipe_trees()
+        return stop
+    try:
+        window = _require_str(body, "window").strip()
+        limit = _strict_int(body, "limit", 200, 1, 500)
+        interactive = _strict_bool(body, "interactive", False)
+        since = body.get("since_epoch")
+        if since is not None and (not isinstance(since, str)
+                                  or not since or len(since) > 64):
+            return _refuse("since_epoch must be a short string")
+        spec = find_window_spec(window)
+    except PreInputError as e:
+        return _refuse(str(e))
+    if spec is None:
+        _wipe_trees_title(window)
+        return _refuse("window not found")
+    hwnd = _window_hwnd(spec)
+    if not _hwnd_alive(hwnd):
+        _wipe_trees(hwnd)
+        _wipe_trees_title(window)
+        return _refuse("window is gone (dead hwnd)")
+    _title = _spec_title(spec)
+    if _denied(_title, None):
+        _wipe_trees(hwnd)
+        return _refuse("refused: denylisted window title")
+    full = _take_snapshot(spec, hwnd, _title, limit,
+                          interactive)
+    if not isinstance(full, dict) or not full.get("ok"):
+        return full if isinstance(full, dict) else _refuse("snapshot failed")
+    epoch = full.get("window_epoch")
+    rows = _SNAP_TREES.get((hwnd, epoch), {}).get("nodes") or []
+    prev = _SNAP_TREES.get((hwnd, since)) if since else None
+    reason = None
+    if since is None:
+        reason = "since_epoch_missing"
+    elif prev is None:
+        reason = "since_epoch_unknown"
+    elif prev.get("boot") != _BOOT_ID:
+        reason = "boot_mismatch"
+    elif prev.get("redaction") != _REDACTION_VERSION:
+        reason = "redaction_version_mismatch"
+    elif prev.get("opts") != (limit, bool(interactive)):
+        # Note, from the live retest: an unchanged tree re-caches under
+        # the same epoch, so a caller changing only the limit sees the
+        # new options in the stored entry and gets an empty delta. That
+        # is truthful - with the tree unchanged and under the limit, the
+        # client's base is identical either way. Where a limit would
+        # truncate differently the tree hash changes, the epoch moves,
+        # and this guard fires. options_mismatch is therefore redundant
+        # for the unchanged case, not dead; the test below pins that.
+        reason = "options_mismatch"
+    elif not (_scope_readable(prev.get("identity"))
+              and _scope_readable(
+                  (_SNAP_TREES.get((hwnd, epoch)) or {}).get("identity"))):
+        # Without a process creation time the node ids cannot be
+        # scoped against pid reuse, so no delta is served for this
+        # window at all.
+        reason = "scope_unreadable"
+    elif not _identity_same(
+            prev.get("identity"),
+            (_SNAP_TREES.get((hwnd, epoch)) or {}).get("identity")):
+        # Identity is scoped to (hwnd, pid, create_time): a different
+        # process behind the same handle is not the same tree.
+        reason = "scope_mismatch"
+    added = removed = changed = []
+    if reason is None:
+        added, removed, changed = _diff_trees(prev["nodes"], rows)
+        touched = len(added) + len(removed) + len(changed)
+        base = max(len(prev["nodes"]), len(rows))
+        if touched > 500 or (base and touched > 0.4 * base):
+            reason = "delta_too_large"
+        if reason is None:
+            # Self-check: the patch must rebuild the tree it describes.
+            rebuilt = apply_delta(prev["nodes"], added, removed, changed,
+                                  order=[r["nid"] for r in rows])
+            if _tree_sha256(rebuilt) != _tree_sha256(rows):
+                reason = "hash_self_check_failed"
+    if reason is not None:
+        return _force_full(full, reason, since)
+    resp = {"ok": True, "delta": True, "full_required": False,
+            "snapshot": full["snapshot"], "hwnd": hwnd,
+            "window": full["window"], "hash": full["hash"],
+            "tree_hash": full["tree_hash"],
+            "tree_sha256": full["tree_sha256"],
+            "redaction": _REDACTION_VERSION, "seq": full["seq"],
+            "boot_id": full["boot_id"], "window_epoch": epoch,
+            "since_epoch": since, "count": full["count"],
+            "walked": full["walked"], "truncated": full["truncated"],
+            "walk_ms": full["walk_ms"],
+            "order": [r["nid"] for r in rows],
+            "added": added, "removed": removed, "changed": changed,
+            "delta_count": len(added) + len(removed) + len(changed)}
+    # Exact size check on the response actually being returned, against
+    # the full snapshot it would replace. No estimate, no placeholder.
+    payload_bytes = len(json.dumps(resp, ensure_ascii=False,
+                                   separators=(",", ":")).encode("utf-8"))
+    full_bytes = len(json.dumps(full, ensure_ascii=False,
+                                separators=(",", ":")).encode("utf-8"))
+    if full_bytes and payload_bytes > 0.6 * full_bytes:
+        return _force_full(full, "delta_bytes_too_large", since)
+    return resp
+
+
 def _take_snapshot(spec, hwnd, title, limit, interactive,
                    fmt=None, inter_only=False, coords=False):
+    if _denied(title, None):
+        # Refuse before walking: a denylisted target is not read, not
+        # cached, and not served.
+        _wipe_trees(hwnd)
+        return _refuse("refused: denylisted window title")
+    stop = _stop_refusal()
+    if stop:
+        # A latched stop serves no tree at all, not even a read: the
+        # same check runs after the walk below, so a stop that latches
+        # mid-walk cannot ride out on this response.
+        _wipe_trees(hwnd)
+        return stop
     started = time.monotonic()
+    identity = _proc_identity(hwnd)
     out, nodes, walked, truncated = _walk_controls(
-        spec, hwnd, limit, interactive)
+        spec, hwnd, limit, interactive, identity=identity)
     if out is None:
         return None
+    stop = _stop_refusal()
+    if stop:
+        _wipe_trees(hwnd)
+        return stop
     snap_hash = hashlib.sha256(json.dumps(
         [hwnd, [(n["title"], n["control_type"], n["class"],
                  n["enabled"], n["rect"]) for n in out]],
@@ -2321,7 +3758,15 @@ def _take_snapshot(spec, hwnd, title, limit, interactive,
             "hash": snap_hash, "nodes": nodes, "spec": spec,
             "limit": limit, "truncated": truncated, "seq": seq,
             "interactive": interactive, "epoch": epoch,
-            "identity": _proc_identity(hwnd)}
+            "identity": identity}
+    _rows = [{"nid": n.get("nid"), "index": n.get("index"),
+              "fields": _node_fields(n)} for n in nodes]
+    snap["_rows"] = _rows
+    _tree_hash = _tree_sha256(_rows)
+    snap["tree_sha256"] = _tree_hash
+    _remember_tree(hwnd, epoch, _rows, snap_hash,
+                   tree_sha256=_tree_hash, opts=(limit, bool(interactive)),
+                   identity=snap["identity"], title=title)
     _SNAPSHOT.update(snap)
     _SNAPSHOTS[snap_id] = snap
     # prune expired / cap store (per-hwnd snapshots coexist)
@@ -2334,13 +3779,15 @@ def _take_snapshot(spec, hwnd, title, limit, interactive,
     _LAST_HASH[hwnd] = snap_hash
     resp = {"ok": True, "snapshot": snap_id, "hwnd": hwnd,
             "window": title, "hash": snap_hash, "tree_hash": snap_hash,
+            "tree_sha256": _tree_hash, "redaction": _REDACTION_VERSION,
             "seq": seq, "boot_id": _BOOT_ID,
             "window_epoch": epoch,
             "taken_ms": int(time.time() * 1000),
             "count": len(out),
             "walked": walked, "truncated": truncated,
             "walk_ms": int((time.monotonic() - started) * 1000),
-            "controls": out}
+            "controls": [dict((k, v) for k, v in n.items() if k != "el")
+                         for n in nodes]}
     if fmt == "md":
         resp["md"] = _controls_md(resp, inter_only, coords)
     return resp
@@ -3419,6 +4866,7 @@ def close(body):
     except BaseException as e:
         raise PostInputError("close failed after dispatch: %s" % e) from e
     _mark_agent_input()
+    _wipe_trees(hwnd)
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline and _hwnd_alive(hwnd):
         time.sleep(0.1)
@@ -3969,6 +5417,8 @@ POST_VERBS = {
     "/clipboard": clipboard,
     "/mode": set_mode,
     "/controls": controls,
+    "/delta": delta_controls,
+    "/capture": capture,
     "/tabtext": tabtext,
     "/shot": shot,
     "/plan": plan,
@@ -4144,6 +5594,10 @@ class H(BaseHTTPRequestHandler):
                 activity(verb, {"refused": str(e)}, False, 0, caller=caller)
                 self._json({"ok": False, "error": str(e)}, 400)
                 return
+            if verb == "/capture":
+                # Always from the header: a body field used to survive
+                # setdefault and become the cooldown key.
+                body["_caller"] = caller
             handler = POST_VERBS.get(verb)
             if handler is None:
                 self._json({"ok": False, "error": "unknown"}, 404)
@@ -4241,6 +5695,14 @@ class H(BaseHTTPRequestHandler):
                 detail["scope"] = body.get("scope")
             if verb == "/controls":
                 detail["count"] = result.get("count", 0)
+            if verb == "/capture":
+                detail["bytes"] = result.get("bytes", 0)
+                detail["sha256"] = result.get("sha256", "")
+            if verb == "/delta":
+                detail["count"] = result.get("count", 0)
+                detail["delta_count"] = result.get("delta_count", 0)
+                detail["full_required"] = bool(
+                    result.get("full_required"))
             activity(verb, detail, bool(result.get("ok")), ms, caller=caller)
             code = 200 if result.get("ok") else int(result.get("_status", 400))
             self._json(result, code)
